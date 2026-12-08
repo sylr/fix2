@@ -1,0 +1,25 @@
+package session_test
+
+import (
+	"context"
+	"github.com/sylr/fix2/fix/session"
+	"testing"
+	"testing/synctest"
+)
+
+func TestAudit9ShutdownDuringToAdmin(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var a *session.Acceptor
+		var err error
+		h := stopFromToAdmin{stop: func(ctx context.Context, _ *session.Session) { err = a.Shutdown(ctx, "maintenance") }}
+		_, _, l, acceptor, ran := shutdownAcceptor(t, h)
+		a = acceptor
+		p := dialPeer(t, l)
+		p.send("A", 0, "98", "0", "108", "30")
+		p.expectSilentEnd()
+		<-ran
+		if err != nil {
+			t.Fatal(err)
+		}
+	})
+}

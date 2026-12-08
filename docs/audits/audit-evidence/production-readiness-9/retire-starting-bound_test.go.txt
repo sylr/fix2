@@ -1,0 +1,39 @@
+package session
+
+import (
+	"github.com/sylr/fix2/fixp"
+	"github.com/sylr/fix2/fixp/internal/codec"
+	"testing"
+	"testing/synctest"
+	"time"
+)
+
+func TestAudit9RetireStartingBound(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h := newGatedUnbound()
+		rs := newRawSession(t, fixp.Unsequenced, fixp.Unsequenced, codec.Optional[uint64]{}, func(c *ServerConfig) {
+			h.recorder = c.Handler.(*recorder)
+			c.Handler = h
+			c.WriteTimeout = 100 * time.Millisecond
+			c.StoreTimeout = 100 * time.Millisecond
+		})
+		defer h.open()
+		id := rs.r.id
+		retired := make(chan error, 1)
+		go func() { retired <- rs.srv.Retire(bg, id) }()
+		<-h.unbound
+		select {
+		case err := <-retired:
+			if err != nil {
+				t.Fatal(err)
+			}
+		case <-time.After(5 * time.Second):
+			st, err := rs.st.Open(bg, id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Errorf("Retire pending after 5s, durable Retired=%t", st.State().Retired)
+		}
+		h.open()
+	})
+}

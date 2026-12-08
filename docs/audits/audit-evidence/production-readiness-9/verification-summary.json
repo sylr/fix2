@@ -1,0 +1,96 @@
+{
+  "source_ref": "f6ab411b6e8543e315f39a9fe2fa642cca772cf8",
+  "platform": "linux/amd64",
+  "go_version": "go1.27.4",
+  "date": "2026-12-08",
+  "diagnostics": [
+    {
+      "id": "A9-01",
+      "test": "TestAudit9RetireStartingBound",
+      "plain_runs": 8,
+      "plain_failures": 8,
+      "race_runs": 3,
+      "race_failures": 3
+    },
+    {
+      "id": "A9-02",
+      "test": "TestAudit9ShutdownDuringToAdmin",
+      "plain_runs": 8,
+      "plain_failures": 8,
+      "race_runs": 3,
+      "race_failures": 2
+    }
+  ],
+  "replay_after_final_logout_race_failures": 3,
+  "concurrent_tcp_accept_race_failures": 3,
+  "linux_race": {
+    "package_pass_lines": [
+      "github.com/sylr/fix2/fix",
+      "github.com/sylr/fix2/fix/dictionary",
+      "github.com/sylr/fix2/fix/dictionary/xmldict",
+      "github.com/sylr/fix2/fix/session",
+      "github.com/sylr/fix2/fix/session/schedule",
+      "github.com/sylr/fix2/fix/session/store/memstore",
+      "github.com/sylr/fix2/fix/tests/dicts/fix40",
+      "github.com/sylr/fix2/fix/tests/dicts/fix44",
+      "github.com/sylr/fix2/fix/tests/dicts/fix50sp2",
+      "github.com/sylr/fix2/fix/tests/dicts/fixlatest",
+      "github.com/sylr/fix2/fix/tests/dicts/fixt11",
+      "github.com/sylr/fix2/fix/tests/e2e",
+      "github.com/sylr/fix2/fix/tests/quickfix-go",
+      "github.com/sylr/fix2/fixp",
+      "github.com/sylr/fix2/fixp/internal/codec",
+      "github.com/sylr/fix2/fixp/session",
+      "github.com/sylr/fix2/fixp/store/memstore",
+      "github.com/sylr/fix2/fixp/tests/silverflash",
+      "github.com/sylr/fix2/internal/gen/sbe",
+      "github.com/sylr/fix2/internal/gen/sbe/examples",
+      "github.com/sylr/fix2/internal/gen/sbe/tests/bigrich",
+      "github.com/sylr/fix2/internal/gen/sbe/tests/newer",
+      "github.com/sylr/fix2/internal/gen/sbe/tests/rich",
+      "github.com/sylr/fix2/internal/gen/sbe/tests/wide",
+      "github.com/sylr/fix2/internal/hrtimer",
+      "github.com/sylr/fix2/sofh",
+      "github.com/sylr/fix2/transport/mem",
+      "github.com/sylr/fix2/transport/tcp",
+      "github.com/sylr/fix2/contribs/binancefix",
+      "github.com/sylr/fix2/contribs/binancefix/cmd/binancefix",
+      "github.com/sylr/fix2/contribs/binancefix/internal/aliasgen",
+      "github.com/sylr/fix2/contribs/binancefix/internal/fakebinance",
+      "github.com/sylr/fix2/contribs/binancefix/internal/fixsbe",
+      "github.com/sylr/fix2/contribs/binancefix/internal/lesofh",
+      "github.com/sylr/fix2/contribs/binancefix/internal/probe",
+      "github.com/sylr/fix2/contribs/fixpecho",
+      "github.com/sylr/fix2/jepsen/infra/inventory"
+    ],
+    "offline_setup_failures": [
+      "github.com/sylr/fix2/cmd/fix2gen",
+      "github.com/sylr/fix2/internal/gen/tagvalue",
+      "github.com/sylr/fix2/contribs/binancemd",
+      "github.com/sylr/fix2/contribs/coinbasemd",
+      "github.com/sylr/fix2/contribs/store/sqlite3",
+      "github.com/sylr/fix2/jepsen/infra/multipass",
+      "github.com/sylr/fix2/jepsen/infra/run",
+      "github.com/sylr/fix2/jepsen/node"
+    ],
+    "external_quickfix": false,
+    "external_silverflash": false
+  },
+  "linux_simd_race": {
+    "packages": [
+      "github.com/sylr/fix2/fix",
+      "github.com/sylr/fix2/fix/session",
+      "github.com/sylr/fix2/fixp/session",
+      "github.com/sylr/fix2/transport/mem",
+      "github.com/sylr/fix2/transport/tcp",
+      "github.com/sylr/fix2/sofh"
+    ]
+  },
+  "controls": {
+    "audit_8_focused_regressions": "passed, -race -count=3",
+    "fix_store_watchdog": "passed, -count=20",
+    "fixp_crash_model": "passed, -race -count=3",
+    "non_race_allocation_tests": "passed in ./fix, ./fix/session and ./internal/gen/sbe/tests/rich",
+    "vet": "passed for ./fix/..., ./fixp/..., ./transport/... and ./sofh"
+  }
+}
