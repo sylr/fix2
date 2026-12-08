@@ -425,6 +425,45 @@ func TestRetireDuringUnbound(t *testing.T) {
 	})
 }
 
+// Retiring a bound session persists the retirement even while its OnUnbound
+// is held. Only the final callback waits for the application.
+func TestRetireBoundSessionWithUnboundHeld(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		st := newCrashStore(0)
+		h := newGatedUnbound()
+		rs := newRawSession(t, fixp.Unsequenced, fixp.Unsequenced, codec.Optional[uint64]{}, func(c *ServerConfig) {
+			h.recorder = c.Handler.(*recorder)
+			c.Handler, c.Store = h, st
+			c.WriteTimeout, c.StoreTimeout = 100*time.Millisecond, 100*time.Millisecond
+		})
+		defer h.open()
+		id := rs.r.id
+		retired := make(chan error, 1)
+		go func() { retired <- rs.srv.Retire(bg, id) }()
+		<-h.unbound
+		select {
+		case err := <-retired:
+			if err != nil {
+				t.Fatal(err)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("Retire is waiting for OnUnbound")
+		}
+		stored, err := st.crash().Open(bg, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !stored.State().Retired {
+			t.Fatal("retirement missing from synced state")
+		}
+		noEvent(t, h.recorder, "while OnUnbound runs")
+		h.open()
+		h.expect(t, "unbound")
+		h.expect(t, "finalized")
+		noEvent(t, h.recorder, "after finalization")
+	})
+}
+
 // retiringUnbound retires its session from OnUnbound, with ctx or with a
 // context of its own.
 type retiringUnbound struct {

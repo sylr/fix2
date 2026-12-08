@@ -126,8 +126,8 @@ type Session struct {
 	out, in fixp.FlowType
 	st      store.Session // nil until negotiated
 	conn    *conn
-	// unbinding is the last connection's unbound while its OnUnbound
-	// runs: the next establishment, and a retirement, wait for it.
+	// unbinding closes after OnUnbound returns, admitting the next
+	// establishment. Retirement can persist as soon as the connection ends.
 	unbinding chan struct{}
 	// afterUnbound, if set, ends a retirement claimed while OnUnbound ran:
 	// run calls it once it returns.
@@ -601,7 +601,8 @@ func (s *Session) run(ctx context.Context, c *conn, reason string) {
 	// A retirement claimed during the exchange finalizes s instead: once.
 	finished = finished && s.state != StateFinalized
 	s.conn = nil
-	s.unbinding = c.unbound
+	s.unbinding = make(chan struct{})
+	close(c.unbound)
 	if s.state == StateEstablished || s.state == StateTerminating {
 		s.state = StateUnbound
 		if finished {
@@ -618,11 +619,11 @@ func (s *Session) run(ctx context.Context, c *conn, reason string) {
 		s.onUnbound(s)
 	}
 	s.mu.Lock()
+	close(s.unbinding)
 	s.unbinding = nil
 	after := s.afterUnbound
 	s.afterUnbound = nil
 	s.mu.Unlock()
-	close(c.unbound)
 	if finished {
 		s.finalize()
 	}

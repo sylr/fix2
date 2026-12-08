@@ -206,9 +206,8 @@ var ErrNoSession = errors.New("fixp/session: no such session")
 // finished, durably (store.State.Retired). Its ID stays refused until
 // forgotten (ServerConfig.Retention). Once begun, a retirement completes,
 // ctx done or not: its waits are bounded by the write and store timeouts.
-// Called while the session's OnUnbound runs, from it or not, Retire
-// returns once the session is retired durably, and OnFinalized follows
-// when OnUnbound returns.
+// Retirement can complete while OnUnbound runs, including when retiring
+// an established session. OnFinalized follows once OnUnbound returns.
 func (srv *Server) Retire(ctx context.Context, id fixp.SessionID) error {
 	srv.mu.Lock()
 	s := srv.sessions[id]
@@ -254,7 +253,7 @@ func (srv *Server) retireSession(s *Session, reason string, automatic bool) erro
 
 	if c != nil {
 		c.fail(reason, nil)
-		<-c.unbound // bounded: fail closes within the write timeout
+		<-c.unbound // reader and writer finished with the connection's store
 	}
 	sctx := s.storeCtx()
 	err := st.Retire(sctx, time.Now())

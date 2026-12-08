@@ -154,6 +154,14 @@ func (s *Session) onLogonLocked(c *conn, m *fix.Message, in Inbound, now time.Ti
 		phase = phaseLogoutSent
 	}
 	switch phase {
+	case phaseAwaitingLogon:
+		// Shutdown may have begun during attachment or authentication.
+		select {
+		case <-c.acceptDone:
+			s.disconnectLocked(c, &LogoutError{Text: "acceptor stopping"})
+			return
+		default:
+		}
 	case phaseLogoutSent:
 		// Logging out, FIX lets us send nothing but what a ResendRequest
 		// asks for: neither a Logon answering it nor a sequence reset.

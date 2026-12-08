@@ -78,6 +78,63 @@ func waitErr(t *testing.T, ch <-chan error, what string) error {
 	return nil
 }
 
+type shutdownOnLogon struct {
+	session.BaseHandler
+	at       string
+	shutdown func(context.Context)
+}
+
+func (h shutdownOnLogon) ToAdmin(ctx context.Context, _ *session.Session, msgType string, _ *fix.Builder) error {
+	if h.at == "ToAdmin" && msgType == "A" {
+		h.shutdown(ctx)
+	}
+	return nil
+}
+
+func (h shutdownOnLogon) Authenticate(ctx context.Context, _ *session.LogonRequest) error {
+	if h.at == "Authenticate" {
+		h.shutdown(ctx)
+	}
+	return nil
+}
+
+type heldListenerClose struct {
+	*mem.Listener
+	release chan struct{}
+}
+
+func (l heldListenerClose) Close() error {
+	<-l.release
+	return l.Listener.Close()
+}
+
+func TestAcceptorShutdownDuringLogon(t *testing.T) {
+	for _, at := range []string{"ToAdmin", "Authenticate"} {
+		t.Run(at, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				var a *session.Acceptor
+				result := make(chan error, 1)
+				h := shutdownOnLogon{at: at, shutdown: func(ctx context.Context) {
+					result <- a.Shutdown(ctx, "maintenance")
+				}}
+				_, _, l, acceptor, _ := shutdownAcceptor(t, h)
+				a = acceptor
+				// Run cannot start the session's stop worker until every listener
+				// closes. Admission must already be closed when Shutdown returns.
+				gate := heldListenerClose{mem.Listen("held"), make(chan struct{})}
+				a.Listen(gate)
+				defer close(gate.release)
+				p := dialPeer(t, l)
+				p.send("A", 0, "98", "0", "108", "30")
+				if err := waitErr(t, result, "Shutdown"); err != nil {
+					t.Fatal(err)
+				}
+				p.expectSilentEnd()
+			})
+		})
+	}
+}
+
 // Shutdown closes the listener, logs the sessions out with its text, the
 // fields ToAdmin added kept, and returns once Run did.
 func TestAcceptorShutdown(t *testing.T) {

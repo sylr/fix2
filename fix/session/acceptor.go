@@ -561,6 +561,10 @@ func (a *Acceptor) serve(ctx context.Context, tc transport.Conn) {
 		refuse("Logon answer cancelled by the handler", slog.String("session", s.id.String()), slog.Any("error", err))
 		return
 	}
+	if ctx.Err() != nil {
+		refuse("acceptor stopping")
+		return
+	}
 	c, err := s.attach(tc, framer)
 	if err != nil {
 		// A second connection for a logged on session is closed without a
@@ -569,6 +573,7 @@ func (a *Acceptor) serve(ctx context.Context, tc transport.Conn) {
 		return
 	}
 	s.mu.Lock()
+	c.acceptDone = ctx.Done()
 	c.logonExtra, c.logoutExtra = extra, logoutExtra
 	s.mu.Unlock()
 	release()
