@@ -148,6 +148,9 @@ func TestAcceptorShutdown(t *testing.T) {
 		if err := waitErr(t, done, "Shutdown"); err != nil {
 			t.Fatalf("Shutdown = %v", err)
 		}
+		// Run is done once Shutdown returns, but the goroutine running it
+		// has yet to send what it returned.
+		synctest.Wait()
 		select {
 		case err := <-ran:
 			if err != nil {
