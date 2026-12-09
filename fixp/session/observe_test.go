@@ -142,6 +142,11 @@ func TestRetention(t *testing.T) {
 	}
 	rs.r.readApps(30)
 	ss, _ := st.Open(bg, rs.r.id)
+	// The writer evicts once its write returned, which may be after the
+	// peer read the messages.
+	eventually(t, func() bool {
+		return errors.Is(ss.Range(bg, 20, 20, func(uint64, []byte) error { return nil }), store.ErrEvicted)
+	})
 	if err := ss.Range(bg, 1, 1, func(uint64, []byte) error { return nil }); !errors.Is(err, store.ErrEvicted) {
 		t.Fatalf("message 1: %v", err)
 	}

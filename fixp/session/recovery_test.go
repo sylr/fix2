@@ -667,7 +667,12 @@ func TestMessagesBeforeOurTerminate(t *testing.T) {
 		_, err := s.Send(ctx, appMsg{1, "pong"})
 		return err
 	}
-	_, cancelSrv, srvDone := newServer(t, l, memstore.New(), srvH, fixp.Unsequenced, nil)
+	// Keepalives longer than the slow write on both sides: neither lapses
+	// meanwhile unless a loaded machine runs its timers over a second late,
+	// where 25ms late was enough with the server's 50ms.
+	_, cancelSrv, srvDone := newServer(t, l, memstore.New(), srvH, fixp.Unsequenced, func(c *ServerConfig) {
+		c.KeepaliveInterval = time.Second
+	})
 	defer func() { cancelSrv(); <-srvDone }()
 	dialer := transport.DialerFunc(func(ctx context.Context) (transport.Conn, error) {
 		c, err := l.Dial(ctx)
