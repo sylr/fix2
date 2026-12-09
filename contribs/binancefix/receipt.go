@@ -15,7 +15,8 @@ type State uint8
 const (
 	// Queued: waiting in the connection's queue, or being written.
 	Queued State = iota + 1
-	// Written: wholly written to the connection, no answer yet.
+	// Written: wholly written to the connection, or a leg of it answered;
+	// a leg at least still awaits its answer.
 	Written
 	// Answered: Binance answered every leg of it (see Receipt.Legs): with
 	// an ExecutionReport, ExecutionReportAck, ListStatus,
@@ -202,6 +203,11 @@ func (r *Receipt) answered(m any, a Answer) (answers, final bool) {
 	defer r.mu.Unlock()
 	if r.state.Final() || !r.apply(m, a) {
 		return false, false
+	}
+	if r.state == Queued {
+		// Answered, so wholly written, though its write may not have
+		// returned yet.
+		r.state = Written
 	}
 	state := Answered
 	for _, l := range r.legs {

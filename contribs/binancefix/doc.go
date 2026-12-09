@@ -67,7 +67,8 @@
 // wait already, and with ErrNotLoggedOn between connections. It returns a
 // Receipt, whose State tells where the request stands:
 //
-//   - Queued, then Written once wholly written;
+//   - Queued, then Written once wholly written, or once a leg of it is
+//     answered, whichever the client learns first;
 //   - Answered (or StatusUnknown, Binance's -1007 TIMEOUT on a leg:
 //     execution status unknown) once every leg of it is answered (see
 //     below);

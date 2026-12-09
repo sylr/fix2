@@ -205,9 +205,12 @@ func TestListCancelAnsweredAfterListStatus(t *testing.T) {
 	p.send(t, &fixsbe.ListStatus{ListID: Some[int64](9), ListStatusType: fixsbe.ListStatusTypeAllDone, ListOrderStatus: fixsbe.ListOrderStatusAllDone,
 		ClListID: []byte("x"), OrigClListID: []byte("L"),
 		Orders: []ListStatusOrders{{OrderID: Some[int64](91), ClOrdID: []byte("w"), Symbol: []byte("BTCUSDT")}, {OrderID: Some[int64](92), ClOrdID: []byte("p"), Symbol: []byte("BTCUSDT")}}})
-	if x := h.next(t, "list"); x.in.Receipt != nil || r.State() != Written {
+	if x := h.next(t, "list"); x.in.Receipt != nil || legs(r) != "cancel x pending;" {
 		t.Fatalf("the ListStatus answered the cancellation: %v, %s", r.State(), legs(r))
 	}
+	// Answering no leg, the ListStatus does not tell it was written: its
+	// write may not have returned yet.
+	waitState(t, r, Written)
 	cancelled := func(orig string) *ExecutionReport {
 		er := reportOf("x", fixsbe.ExecTypeCanceled)
 		er.OrigClOrdID, er.ListID = []byte(orig), Some[int64](9)
