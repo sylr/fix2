@@ -2,6 +2,8 @@ package session_test
 
 import (
 	"context"
+	"log/slog"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -36,11 +38,14 @@ func TestScheduleWindows(t *testing.T) {
 		}
 		l := mem.Listen("acceptor")
 		a := session.NewAcceptor(session.AcceptorOptions{})
+		var logs logBuffer // both sessions', shown if the test fails
+		logger := slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
 		ar := newRecorder()
 		ac := session.Config{
 			ID:       session.SessionID{BeginString: session.FIX44, SenderCompID: "ACC", TargetCompID: "INI"},
 			Handler:  ar,
 			Schedule: sched,
+			Logger:   logger.With("side", "acceptor"),
 		}
 		session.GoTimers(&ac)
 		acc, err := a.Add(ac)
@@ -54,6 +59,7 @@ func TestScheduleWindows(t *testing.T) {
 			ID:       session.SessionID{BeginString: session.FIX44, SenderCompID: "INI", TargetCompID: "ACC"},
 			Handler:  ir,
 			Schedule: sched,
+			Logger:   logger.With("side", "initiator"),
 		}
 		session.GoTimers(&ic)
 		ini, err := i.Add(ic, l)
@@ -85,7 +91,10 @@ func TestScheduleWindows(t *testing.T) {
 		reason := ar.logouts[0]
 		ar.mu.Unlock()
 		if reason == nil || !strings.Contains(reason.Error(), "session window ended") {
-			t.Errorf("logout reason %v, want the window's end", reason)
+			ir.mu.Lock()
+			ireasons := slices.Clone(ir.logouts)
+			ir.mu.Unlock()
+			t.Errorf("logout reason %v, want the window's end; the initiator's %v; logs:\n%s", reason, ireasons, logs.String())
 		}
 		// The second window starts afresh.
 		ir.wait(t, func() bool { return ir.logons == 2 })

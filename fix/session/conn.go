@@ -324,6 +324,10 @@ func (s *Session) disconnectLocked(c *conn, reason error) {
 	if c.reason == nil {
 		c.reason = reason
 	}
+	// The reason recorded first, as when a Logout closing the connection
+	// was answered before the counterparty hung up: what the log, OnLogout
+	// and close report alike.
+	reason = c.reason
 	s.unsentLocked(c)
 	c.timer.Stop()
 	c.tc.Close()
