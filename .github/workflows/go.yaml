@@ -23,7 +23,7 @@ concurrency:
   cancel-in-progress: true
 jobs:
   test:
-    name: Test (${{ matrix.os }}${{ matrix.simd && ', simd' || '' }})
+    name: Test (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     permissions:
       contents: read
@@ -34,9 +34,11 @@ jobs:
         # amd64 and arm64; darwin, which has its own hrtimer in assembly,
         # on arm64: macos-26 runs the macOS 26 arm64 image.
         os: [ubuntu-26.04, ubuntu-26.04-arm, macos-26]
-        simd: [false, true]
     env:
-      GOEXPERIMENT: ${{ matrix.simd && 'simd' || '' }}
+      COVERAGE_FILES: coverage.txt,contribs/binancefix/coverage.txt,contribs/binancemd/coverage.txt,contribs/coinbasemd/coverage.txt,contribs/fixpecho/coverage.txt,contribs/store/sqlite3/coverage.txt
+    # Without, then with GOEXPERIMENT=simd, one after the other on the same
+    # runner: one runner per platform to wait for, macOS's being scarce.
+    # The simd build is tested even when the other failed.
     steps:
       - name: Check out code
         uses: actions/checkout@v7
@@ -52,6 +54,7 @@ jobs:
             jepsen/*/go.sum
 
       - name: Verify go mod
+        id: mod
         run: make go-mod-verify
 
       - name: Vet
@@ -60,22 +63,44 @@ jobs:
       - name: Test
         run: make test test-contribs RACE=1 CODECOV=1
 
+      # Each platform covers code the others do not, SIMD checksums,
+      # darwin's hrtimer: Codecov merges them. Uploaded before the simd
+      # build's tests write over the coverage files.
+      - name: Upload coverage to Codecov
+        uses: codecov/codecov-action@v7
+        with:
+          files: ${{ env.COVERAGE_FILES }}
+          flags: ${{ runner.os }}-${{ runner.arch }}
+          use_oidc: true
+
+      - name: Vet (simd)
+        if: ${{ !cancelled() && steps.mod.outcome == 'success' }}
+        env:
+          GOEXPERIMENT: simd
+        run: make vet
+
+      - name: Test (simd)
+        id: test-simd
+        if: ${{ !cancelled() && steps.mod.outcome == 'success' }}
+        env:
+          GOEXPERIMENT: simd
+        run: make test test-contribs RACE=1 CODECOV=1
+
+      - name: Upload coverage to Codecov (simd)
+        if: ${{ !cancelled() && steps.test-simd.outcome == 'success' }}
+        uses: codecov/codecov-action@v7
+        with:
+          files: ${{ env.COVERAGE_FILES }}
+          flags: ${{ runner.os }}-${{ runner.arch }}-simd
+          use_oidc: true
+
       # The generated code, the module's and the contribs', is what
       # fix2gen makes of its dictionaries and schemas: regenerated, nothing
       # changes, nothing is added. Generation is the same on every
       # platform: checked once.
       - name: Verify the generated code
-        if: matrix.os == 'ubuntu-26.04' && !matrix.simd
+        if: ${{ !cancelled() && steps.mod.outcome == 'success' && matrix.os == 'ubuntu-26.04' }}
         run: make generate-verify
-
-      - name: Upload coverage to Codecov
-        uses: codecov/codecov-action@v7
-        with:
-          files: coverage.txt,contribs/binancefix/coverage.txt,contribs/binancemd/coverage.txt,contribs/coinbasemd/coverage.txt,contribs/fixpecho/coverage.txt,contribs/store/sqlite3/coverage.txt
-          # Each platform covers code the others do not, SIMD checksums,
-          # darwin's hrtimer: Codecov merges them.
-          flags: ${{ runner.os }}-${{ runner.arch }}${{ matrix.simd && '-simd' || '' }}
-          use_oidc: true
 
   fuzz:
     name: Fuzz (${{ matrix.os }}${{ matrix.simd && ', simd' || '' }})
