@@ -10,11 +10,13 @@ import (
 	"crypto/x509/pkix"
 	"encoding/pem"
 	"errors"
+	"log/slog"
 	"math/big"
 	"net"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -30,8 +32,10 @@ func serverOpts() serverOptions {
 		flow:        fixp.Recoverable,
 		clientFlows: []fixp.FlowType{fixp.Recoverable, fixp.Idempotent, fixp.Unsequenced},
 		token:       "s3cret",
-		keepalive:   100 * time.Millisecond,
-		echoWait:    time.Second,
+		// A second: 100ms can lapse under -race on a loaded runner, after
+		// 150ms of silence, ending a connection mid-run.
+		keepalive: time.Second,
+		echoWait:  time.Second,
 	}
 }
 
@@ -39,12 +43,30 @@ func clientOpts(flow fixp.FlowType) clientOptions {
 	return clientOptions{
 		flow:      flow,
 		token:     "s3cret",
-		keepalive: 100 * time.Millisecond,
+		keepalive: time.Second,
 		count:     2000,
 		window:    50,
 		size:      64,
 		timeout:   30 * time.Second,
 	}
+}
+
+// logBuffer collects what loggers write, from any goroutine.
+type logBuffer struct {
+	mu sync.Mutex
+	b  bytes.Buffer
+}
+
+func (b *logBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.b.Write(p)
+}
+
+func (b *logBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.b.String()
 }
 
 // startServer runs an echo server on l until the test ends.
@@ -65,19 +87,31 @@ func TestEcho(t *testing.T) {
 	for _, serverFlow := range []fixp.FlowType{fixp.Recoverable, fixp.Idempotent, fixp.Unsequenced} {
 		for _, clientFlow := range []fixp.FlowType{fixp.Recoverable, fixp.Idempotent, fixp.Unsequenced} {
 			t.Run(serverFlow.String()+"/"+clientFlow.String(), func(t *testing.T) {
+				// Both sessions' logs, shown if the run is not clean. Registered
+				// before the server's cleanup, so shown after it too fails.
+				var logs logBuffer
+				logger := slog.New(slog.NewTextHandler(&logs, nil))
+				t.Cleanup(func() {
+					if t.Failed() {
+						t.Logf("logs:\n%s", logs.String())
+					}
+				})
 				l := mem.Listen("echo")
 				so := serverOpts()
 				so.flow = serverFlow
+				so.logger = logger.With("side", "server")
 				startServer(t, so, l)
 				for _, size := range []int{minSize, 1024} {
 					o := clientOpts(clientFlow)
 					o.size = size
+					o.logger = logger.With("side", "client")
 					r, err := load(context.Background(), o, l)
 					if err != nil {
-						t.Fatal(err)
+						t.Fatalf("%v", err)
 					}
 					if r.sent != o.count || r.echoed != o.count || len(r.rtts) != o.count || r.duplicates != 0 || r.notApplied != 0 {
-						t.Fatalf("size %d: %+v", size, r)
+						t.Fatalf("size %d: sent %d echoed %d rtts %d duplicates %d notApplied %d establishments %d",
+							size, r.sent, r.echoed, len(r.rtts), r.duplicates, r.notApplied, r.establishments)
 					}
 				}
 			})
@@ -512,14 +546,14 @@ func TestRunCommands(t *testing.T) {
 	var serverErr bytes.Buffer
 	done := make(chan int, 1)
 	go func() {
-		done <- run(ctx, []string{"server", "--listen", addr, "--token", "t", "--keepalive", "100ms", "--log-level", "warn"}, &bytes.Buffer{}, &serverErr)
+		done <- run(ctx, []string{"server", "--listen", addr, "--token", "t", "--keepalive", "1s", "--log-level", "warn"}, &bytes.Buffer{}, &serverErr)
 	}()
 	var out, errOut bytes.Buffer
 	code := 1
 	for range 50 {
 		out.Reset()
 		errOut.Reset()
-		code = run(context.Background(), []string{"client", "--connect", addr, "--token", "t", "--count", "500", "--keepalive", "100ms", "--timeout", "5s", "--log-level", "warn"}, &out, &errOut)
+		code = run(context.Background(), []string{"client", "--connect", addr, "--token", "t", "--count", "500", "--keepalive", "1s", "--timeout", "5s", "--log-level", "warn"}, &out, &errOut)
 		if code == 0 || !strings.Contains(errOut.String(), "not established") {
 			break
 		}
