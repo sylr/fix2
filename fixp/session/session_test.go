@@ -40,6 +40,9 @@ func TestUnsequenced(t *testing.T) {
 	if e := p.clientH.expect(t, "message"); e.body != "back" {
 		t.Fatalf("client got %v", e)
 	}
+	// Counted once the client's write returned, which may be after the
+	// server read and answered them.
+	eventually(t, func() bool { return cs.Stats().MessagesSent.Load() >= 3 })
 	if n := cs.Stats().MessagesSent.Load(); n != 3 {
 		t.Errorf("client sent %d", n)
 	}
