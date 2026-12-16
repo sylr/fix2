@@ -8,7 +8,10 @@ on:
   pull_request:
   schedule:
     # Every night the fuzzers run longer, from the corpus grown so far.
-    - cron: "23 2 * * *"
+    # 05:00Z, before Europe's day and after the Americas': macOS runners,
+    # scarce from about 13:30Z to 22:00Z, are then to be had. GitHub may
+    # start a scheduled run hours late all the same.
+    - cron: "0 5 * * *"
   workflow_dispatch:
     inputs:
       fuzztime:
