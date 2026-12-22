@@ -61,7 +61,7 @@ GO_BUILD_FLAGS          := $(strip $(GO_BUILD_FLAGS)) $(if $(GO_BUILD_TAGS),-tag
 GO_BUILD_LDFLAGS_OPTIMS := $(strip $(GO_BUILD_LDFLAGS_OPTIMS))
 GO_BUILD_LDFLAGS        := -ldflags '$(GO_BUILD_LDFLAGS_OPTIMS) -X main.Version=$(GIT_VERSION) -extldflags "$(GO_BUILD_EXTLDFLAGS)"'
 
-GO_TOOLS_GOLANGCI_LINT_VERSION ?= v2.1.6
+GO_TOOLS_GOLANGCI_LINT_VERSION ?= v2.16.0
 GO_TOOLS_GOLANGCI_LINT         ?= $(shell $(GO) env GOPATH)/bin/golangci-lint-$(GO_TOOLS_GOLANGCI_LINT_VERSION)
 
 # ------------------------------------------------------------------------------

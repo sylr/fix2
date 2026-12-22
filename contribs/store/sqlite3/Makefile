@@ -1,6 +1,6 @@
 GO ?= $(shell which go)
 
-GO_TOOLS_GOLANGCI_LINT_VERSION ?= v2.1.6
+GO_TOOLS_GOLANGCI_LINT_VERSION ?= v2.16.0
 GO_TOOLS_GOLANGCI_LINT         ?= $(shell $(GO) env GOPATH)/bin/golangci-lint-$(GO_TOOLS_GOLANGCI_LINT_VERSION)
 
 # go-sqlite3 is a cgo package: everything here needs a C compiler.
