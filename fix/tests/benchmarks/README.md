@@ -15,7 +15,7 @@ generates from one dictionary, `spec/FIX44.xml`.
     make stats                      # benchstat: every pair against fix2/fix2
 
 The engines: fix2, [QuickFIX/Go](https://github.com/quickfixgo/quickfix)
-v0.9.12, [QuickFIX/J](https://github.com/quickfix-j/quickfixj) 3.0.2 and
+v0.9.13, [QuickFIX/J](https://github.com/quickfix-j/quickfixj) 3.0.2 and
 [QuickFIX C++](https://github.com/quickfix/quickfix) 1.16.0.
 
 This directory is a module of its own: QuickFIX/Go is a dependency of the
@@ -41,7 +41,7 @@ built with the same.
 
 ## Generated code
 
-`spec/FIX44.xml` is the FIX 4.4 dictionary QuickFIX/Go v0.9.12 ships, the
+`spec/FIX44.xml` is the FIX 4.4 dictionary QuickFIX/Go v0.9.13 ships, the
 full one QuickFIX engines derive from. Each engine's generator generates
 its code from it, which each agent builds and reads every message with, and
 each engine validates every message it receives against it:
@@ -187,7 +187,7 @@ stack rather than the engine at small windows; every other engine turns
 Nagle's algorithm off (TCP_NODELAY on). Its acceptor listens on every
 interface, having no setting to listen on one; the initiator connects over
 the loopback all the same. QuickFIX/Go verifies no CheckSum: it has no
-setting to, in v0.9.12 as in its main branch.
+setting to, in v0.9.13 as in its main branch.
 
 - **The same dictionary**: both ends validate every message they receive
   against `spec/FIX44.xml`, which their code is generated from; the

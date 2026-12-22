@@ -5,7 +5,7 @@ go 1.27
 require (
 	github.com/rs/zerolog v1.35.1
 	github.com/spf13/cobra v1.10.2
-	github.com/spf13/pflag v1.0.9
+	github.com/spf13/pflag v1.1.0
 	github.com/sylr/fix2 v0.1.0
 	github.com/sylr/fix2/contribs/binancefix v0.1.0
 )
@@ -13,9 +13,9 @@ require (
 require (
 	github.com/dave/jennifer v1.7.1 // indirect
 	github.com/inconshreveable/mousetrap v1.1.0 // indirect
-	github.com/mattn/go-colorable v0.1.14 // indirect
-	github.com/mattn/go-isatty v0.0.20 // indirect
-	golang.org/x/sys v0.47.0 // indirect
+	github.com/mattn/go-colorable v0.1.16 // indirect
+	github.com/mattn/go-isatty v0.0.24 // indirect
+	golang.org/x/sys v0.51.0 // indirect
 )
 
 // fix2 and binancefix (the FIX SBE client of --sbe) are developed
