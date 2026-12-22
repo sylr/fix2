@@ -221,9 +221,8 @@ against Silverflash, the FIX Trading Community's reference implementation,
 when `FIX2_SILVERFLASH` names one. `make
 fuzz` runs every fuzz target, the contribs' too, for `FUZZTIME` each (30s by
 default); a failing input lands in its package's `testdata/fuzz`. CI runs
-the tests on Linux, amd64 and arm64, and on macOS, arm64, with and without
-`GOEXPERIMENT=simd`, and fuzzes on Linux amd64 and arm64: 20s per target on
-every push, 3 minutes every night.
+the tests on Linux, amd64 and arm64, with and without `GOEXPERIMENT=simd`,
+and fuzzes on both: 20s per target on every push, 3 minutes every week.
 
 ## Conformance
 

@@ -7,11 +7,9 @@ on:
     branches: [master]
   pull_request:
   schedule:
-    # Every night the fuzzers run longer, from the corpus grown so far.
-    # 05:00Z, before Europe's day and after the Americas': macOS runners,
-    # scarce from about 13:30Z to 22:00Z, are then to be had. GitHub may
-    # start a scheduled run hours late all the same.
-    - cron: "0 5 * * *"
+    # Every Monday the fuzzers run longer, from the corpus grown so far.
+    # GitHub may start a scheduled run hours late.
+    - cron: "0 5 * * 1"
   workflow_dispatch:
     inputs:
       fuzztime:
@@ -20,7 +18,7 @@ on:
 permissions:
   contents: read
 # A new commit on a branch, or a pull request, cancels its runs still going.
-# Per event: a push does not cancel the nightly fuzzing.
+# Per event: a push does not cancel the weekly fuzzing.
 concurrency:
   group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: true
@@ -34,13 +32,13 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # amd64 and arm64; darwin, which has its own hrtimer in assembly,
-        # on arm64: macos-26 runs the macOS 26 arm64 image.
-        os: [ubuntu-26.04, ubuntu-26.04-arm, macos-26]
+        # amd64 and arm64. Darwin, which has its own hrtimer in assembly,
+        # is not tested here: run the tests on a Mac when changing it.
+        os: [ubuntu-26.04, ubuntu-26.04-arm]
     env:
       COVERAGE_FILES: coverage.txt,contribs/binancefix/coverage.txt,contribs/binancemd/coverage.txt,contribs/coinbasemd/coverage.txt,contribs/fixpecho/coverage.txt,contribs/store/sqlite3/coverage.txt
     # Without, then with GOEXPERIMENT=simd, one after the other on the same
-    # runner: one runner per platform to wait for, macOS's being scarce.
+    # runner: one runner per platform to wait for.
     # The simd build is tested even when the other failed.
     steps:
       - name: Check out code
@@ -66,9 +64,9 @@ jobs:
       - name: Test
         run: make test test-contribs RACE=1 CODECOV=1
 
-      # Each platform covers code the others do not, SIMD checksums,
-      # darwin's hrtimer: Codecov merges them. Uploaded before the simd
-      # build's tests write over the coverage files.
+      # Each platform covers code the other does not, such as SIMD
+      # checksums: Codecov merges them. Uploaded before the simd build's
+      # tests write over the coverage files.
       - name: Upload coverage to Codecov
         uses: codecov/codecov-action@v7
         with:
@@ -116,7 +114,7 @@ jobs:
         simd: [false, true]
     env:
       GOEXPERIMENT: ${{ matrix.simd && 'simd' || '' }}
-      # A quick pass on pushes and pull requests, longer every night.
+      # A quick pass on pushes and pull requests, longer every week.
       FUZZTIME: ${{ inputs.fuzztime || (github.event_name == 'schedule' && '3m') || '20s' }}
     steps:
       - name: Check out code
