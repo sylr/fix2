@@ -36,7 +36,7 @@ jobs:
         # is not tested here: run the tests on a Mac when changing it.
         os: [ubuntu-26.04, ubuntu-26.04-arm]
     env:
-      COVERAGE_FILES: coverage.txt,contribs/binancefix/coverage.txt,contribs/binancemd/coverage.txt,contribs/coinbasemd/coverage.txt,contribs/fixpecho/coverage.txt,contribs/store/sqlite3/coverage.txt
+      COVERAGE_FILES: coverage.txt,contribs/binancefix/coverage.txt,contribs/binancemd/coverage.txt,contribs/coinbasemd/coverage.txt,contribs/fixpecho/coverage.txt,contribs/store/postgres/coverage.txt,contribs/store/sqlite3/coverage.txt
     # Without, then with GOEXPERIMENT=simd, one after the other on the same
     # runner: one runner per platform to wait for.
     # The simd build is tested even when the other failed.
@@ -60,6 +60,13 @@ jobs:
 
       - name: Vet
         run: make vet
+
+      # contribs/store/postgres runs a server of its own from these programs;
+      # its tests would be skipped without them.
+      - name: Locate PostgreSQL
+        run: |
+          ls -d /usr/lib/postgresql/*/bin || { sudo apt-get update && sudo apt-get install -y postgresql; }
+          echo "FIX2_POSTGRES_BIN=$(ls -d /usr/lib/postgresql/*/bin | sort -V | tail -1)" >> "$GITHUB_ENV"
 
       - name: Test
         run: make test test-contribs RACE=1 CODECOV=1
