@@ -42,10 +42,10 @@ jobs:
     # The simd build is tested even when the other failed.
     steps:
       - name: Check out code
-        uses: actions/checkout@v7
+        uses: actions/checkout@v7.0.1
 
       - name: Set up Go
-        uses: actions/setup-go@v7
+        uses: actions/setup-go@v7.1.0
         with:
           go-version: "1.27"
           cache-dependency-path: |
@@ -68,7 +68,7 @@ jobs:
       # checksums: Codecov merges them. Uploaded before the simd build's
       # tests write over the coverage files.
       - name: Upload coverage to Codecov
-        uses: codecov/codecov-action@v7
+        uses: codecov/codecov-action@v7.1.1
         with:
           files: ${{ env.COVERAGE_FILES }}
           flags: ${{ runner.os }}-${{ runner.arch }}
@@ -89,7 +89,7 @@ jobs:
 
       - name: Upload coverage to Codecov (simd)
         if: ${{ !cancelled() && steps.test-simd.outcome == 'success' }}
-        uses: codecov/codecov-action@v7
+        uses: codecov/codecov-action@v7.1.1
         with:
           files: ${{ env.COVERAGE_FILES }}
           flags: ${{ runner.os }}-${{ runner.arch }}-simd
@@ -118,10 +118,10 @@ jobs:
       FUZZTIME: ${{ inputs.fuzztime || (github.event_name == 'schedule' && '3m') || '20s' }}
     steps:
       - name: Check out code
-        uses: actions/checkout@v7
+        uses: actions/checkout@v7.0.1
 
       - name: Set up Go
-        uses: actions/setup-go@v7
+        uses: actions/setup-go@v7.1.0
         with:
           go-version: "1.27"
           cache-dependency-path: |
@@ -136,7 +136,7 @@ jobs:
 
       # The inputs the fuzzers found interesting, kept from run to run.
       - name: Restore the fuzz corpus
-        uses: actions/cache@v6
+        uses: actions/cache@v6.1.0
         with:
           path: ${{ steps.gocache.outputs.dir }}/fuzz
           key: fuzz-${{ matrix.os }}-${{ matrix.simd }}-${{ github.run_id }}-${{ github.run_attempt }}
@@ -149,7 +149,7 @@ jobs:
       # as a regression seed once fixed.
       - name: Upload failing inputs
         if: failure()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@v7.0.2
         with:
           name: fuzz-failures-${{ matrix.os }}${{ matrix.simd && '-simd' || '' }}
           path: "**/testdata/fuzz/"
