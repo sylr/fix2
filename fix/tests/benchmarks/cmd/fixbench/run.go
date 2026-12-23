@@ -24,7 +24,7 @@ type result struct {
 	rtt      []int64 // sorted
 	iniCPU   time.Duration
 	accCPU   time.Duration
-	iniMaxRS int64 // bytes, over the process's life
+	iniMaxRS int64 // bytes, until the process is told to stop
 	accMaxRS int64
 }
 
@@ -124,6 +124,7 @@ type proc struct {
 	cmd   *exec.Cmd
 	stdin io.WriteCloser
 	lines chan string // stdout, closed at its end
+	hwm   int64       // on Linux, peak resident set size as stop was called, in bytes
 }
 
 func (p *proc) String() string { return p.role + " " + p.im.name }
@@ -208,6 +209,12 @@ func (p *proc) usage(ctx context.Context) (time.Duration, error) {
 
 // stop closes the agent's stdin and waits for it to exit, successfully.
 func (p *proc) stop(ctx context.Context) error {
+	if runtime.GOOS == "linux" {
+		var err error
+		if p.hwm, err = readHWM(p.cmd.Process.Pid); err != nil {
+			return fmt.Errorf("%s: %w", p, err)
+		}
+	}
 	p.stdin.Close()
 	for {
 		select {
@@ -243,8 +250,16 @@ func (p *proc) kill() {
 	}
 }
 
-// maxRSS returns the agent's maximum resident set size, in bytes.
+// maxRSS returns the maximum resident set size of the agent, stopped, in
+// bytes.
+//
+// On Linux it is not the rusage's: a process's ru_maxrss starts from its
+// parent's, across execve(2), so that an agent smaller than the driver would
+// report the driver's. VmHWM is that of the agent's own address space.
 func (p *proc) maxRSS() int64 {
+	if runtime.GOOS == "linux" {
+		return p.hwm
+	}
 	ru, ok := p.cmd.ProcessState.SysUsage().(*syscall.Rusage)
 	if !ok {
 		return 0
@@ -253,6 +268,28 @@ func (p *proc) maxRSS() int64 {
 		return int64(ru.Maxrss) // bytes
 	}
 	return int64(ru.Maxrss) * 1024 // KiB
+}
+
+// readHWM returns the peak resident set size of a running process, in bytes,
+// from Linux's /proc.
+func readHWM(pid int) (int64, error) {
+	path := fmt.Sprintf("/proc/%d/status", pid)
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return 0, err
+	}
+	for l := range strings.Lines(string(b)) {
+		v, ok := strings.CutPrefix(l, "VmHWM:")
+		if !ok {
+			continue
+		}
+		kib, err := strconv.ParseInt(strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(v), "kB")), 10, 64)
+		if err != nil {
+			return 0, fmt.Errorf("%s: VmHWM: %w", path, err)
+		}
+		return kib * 1024, nil
+	}
+	return 0, fmt.Errorf("%s: no VmHWM", path) // the process exited
 }
 
 // prefixWriter prefixes each line written to w.

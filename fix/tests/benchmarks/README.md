@@ -110,9 +110,10 @@ and no further at 100000.
   measured requests flow, per request; the acceptor's is read around the
   initiator's measurement, so it also covers the driver's few exchanges
   with the initiator, during which the acceptor idles;
-- **max RSS**: of each process over its life, dictionary included; the
-  JVM's follows its heap, sized by its defaults from the machine's memory,
-  not by what QuickFIX/J needs.
+- **max RSS**: of each process over its life, dictionary included, on
+  Linux its `VmHWM` read before it is told to stop (its `ru_maxrss` starts
+  from the driver's); the JVM's follows its heap, sized by its defaults
+  from the machine's memory, not by what QuickFIX/J needs.
 
 The summary describes the runs: for each scenario and window, the median
 of the runs of each pair, and the slowest and fastest runs' throughputs,
