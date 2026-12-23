@@ -316,3 +316,16 @@ func TestFloatEdges(t *testing.T) {
 		t.Errorf("6 = %v, %v", avg, err)
 	}
 }
+
+// Integers take a path of their own: what it writes is what strconv does.
+func TestAppendFloat_LikeStrconv(t *testing.T) {
+	for _, v := range []float64{
+		0, math.Copysign(0, -1), 1, -1, 1000000, 0.5, -0.5, 1.08255, 1e15, 1e22, -1e22,
+		1<<53 - 1, 1 << 53, 1<<53 + 2, -(1<<53 - 1), -(1 << 53), 1 << 62, 1 << 63, -(1 << 63), 1 << 64,
+		math.MaxFloat64, -math.MaxFloat64, math.SmallestNonzeroFloat64,
+	} {
+		if got, want := string(AppendFloat(nil, v)), strconv.FormatFloat(v, 'f', -1, 64); got != want {
+			t.Errorf("AppendFloat(%g) = %s, want %s", v, got, want)
+		}
+	}
+}

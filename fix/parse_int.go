@@ -93,5 +93,10 @@ func AppendFloat(dst []byte, v float64) []byte {
 	if math.IsNaN(v) || math.IsInf(v, 0) {
 		panic(fmt.Sprintf("fix2: %v is not a FIX float", v))
 	}
+	// An integer, as most quantities are, is formatted as one, several times
+	// faster: exact below 2^53, the digits are the same. Not -0, "-0".
+	if math.Abs(v) < 1<<53 && v == math.Trunc(v) && (v != 0 || !math.Signbit(v)) {
+		return strconv.AppendInt(dst, int64(v), 10)
+	}
 	return strconv.AppendFloat(dst, v, 'f', -1, 64)
 }
