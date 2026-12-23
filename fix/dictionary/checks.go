@@ -361,29 +361,23 @@ func (d *Dict) checkStructure(msg *fix.Message, mdef *MessageDef, checks Checks)
 	walk := groupWalk{d: d, mdef: mdef, fields: fields, check: checks&CheckGroupCounts != 0,
 		required: checks&CheckGroupRequired != 0, order: checks&CheckGroupOrder != 0,
 		empty: checks&CheckEmptyRequiredGroups != 0}
-	var seen map[int]bool
-	if checks&CheckRepeatedTags != 0 {
-		seen = make(map[int]bool, len(fields))
-	}
+	var seen tagSet
+	track := checks&CheckRepeatedTags != 0
 	phase := sectionHeader
 	for i := 0; i < len(fields); i++ {
 		f := fields[i]
 		e := d.lookup(mdef, f.Tag)
 		if e == nil {
 			// Reported by validate if checked; a repeated one otherwise.
-			if seen != nil && checks&unknownCheck(f.Tag) == 0 {
-				if seen[f.Tag] {
+			if track && checks&unknownCheck(f.Tag) == 0 {
+				if !seen.add(f.Tag) {
 					return d.repeated(f.Tag, mdef)
 				}
-				seen[f.Tag] = true
 			}
 			continue
 		}
-		if seen != nil {
-			if seen[f.Tag] {
-				return d.repeated(f.Tag, mdef)
-			}
-			seen[f.Tag] = true
+		if track && !seen.add(f.Tag) {
+			return d.repeated(f.Tag, mdef)
 		}
 		if checks&CheckOrder != 0 && e.section != sectionAny {
 			if e.section < phase {
@@ -406,6 +400,40 @@ func (d *Dict) checkStructure(msg *fix.Message, mdef *MessageDef, checks Checks)
 		}
 	}
 	return nil
+}
+
+// tagSet is a set of tags, those a message holds outside group entries: a
+// list scanned, on the stack, up to 32, more than most messages hold, then a
+// map, so that a message of many tags does not cost quadratic time.
+type tagSet struct {
+	n    int
+	tags [32]int
+	m    map[int]struct{} // every tag, once tags is full
+}
+
+// add adds tag, and reports whether it was not in the set.
+func (s *tagSet) add(tag int) bool {
+	if s.m == nil {
+		for _, t := range s.tags[:s.n] {
+			if t == tag {
+				return false
+			}
+		}
+		if s.n < len(s.tags) {
+			s.tags[s.n] = tag
+			s.n++
+			return true
+		}
+		s.m = make(map[int]struct{}, 2*len(s.tags))
+		for _, t := range s.tags {
+			s.m[t] = struct{}{}
+		}
+	}
+	if _, ok := s.m[tag]; ok {
+		return false
+	}
+	s.m[tag] = struct{}{}
+	return true
 }
 
 // repeated reports tag, which appears more than once in a message of type

@@ -840,3 +840,39 @@ func TestValidate_RealDictionariesTopLevel(t *testing.T) {
 		})
 	}
 }
+
+// Repeated tags are found past the 32 a tagSet holds without a map, whether
+// the first of the two came before or after it was full.
+func TestCheckRepeatedTags_Many(t *testing.T) {
+	d, err := xmldict.Load(strings.NewReader(testDictXML))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var many strings.Builder
+	for tag := 9001; tag <= 9060; tag++ {
+		fmt.Fprintf(&many, "%d=x\x01", tag)
+	}
+	base := "35=D\x0149=SENDER\x0156=TARGET\x0134=1\x0152=20231001-12:00:00\x01" +
+		"11=ORD1\x0154=1\x0160=20231001-12:00:00\x0140=1\x0155=AAPL\x01" + many.String()
+	const checks = dictionary.CheckAll &^ dictionary.CheckUserDefinedTags
+	for _, tag := range []int{0, 9001, 9040, 9060} {
+		body := base
+		if tag != 0 {
+			body += fmt.Sprintf("%d=y\x01", tag)
+		}
+		msg, err := fix.Parse(buildFIXMsg(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		err = d.ValidateWith(&msg, checks)
+		var verr *dictionary.ValidationError
+		switch {
+		case tag == 0:
+			if err != nil {
+				t.Errorf("no repeated tag: %v", err)
+			}
+		case !errors.As(err, &verr) || !errors.Is(err, dictionary.ErrRepeatedTag) || verr.Tag != tag:
+			t.Errorf("tag %d repeated: %v, want ErrRepeatedTag", tag, err)
+		}
+	}
+}
