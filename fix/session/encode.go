@@ -53,10 +53,6 @@ const (
 	statusNextTooHigh = "10" // Received NextExpectedMsgSeqNum too high
 )
 
-// reservedTags are the tags the session writes on every message it sends:
-// an application message setting one is refused.
-var reservedTags = [...]int{8, 9, 10, 34, 35, 43, 49, 50, 52, 56, 57, 122, 142, 143, 369, 1128}
-
 // sealReserved reports whether a session with an Encrypter writes tag
 // itself: a reserved one, or SecureDataLen (90) and SecureData (91), which it
 // writes when it seals a message.
@@ -64,12 +60,13 @@ func sealReserved(tag int) bool {
 	return tag == tagSecureDataLen || tag == tagSecureData || reserved(tag)
 }
 
-// reserved reports whether the session writes tag itself.
+// reserved reports whether the session writes tag itself, on every message it
+// sends: an application message setting one is refused. A switch, as it runs
+// for every field sent.
 func reserved(tag int) bool {
-	for _, t := range reservedTags {
-		if t == tag {
-			return true
-		}
+	switch tag {
+	case 8, 9, 10, 34, 35, 43, 49, 50, 52, 56, 57, 122, 142, 143, 369, 1128:
+		return true
 	}
 	return false
 }
