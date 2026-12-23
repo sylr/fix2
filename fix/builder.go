@@ -388,23 +388,33 @@ func (b *Builder) appendBody(dst []byte, extra []Field, p *Profile, reserved fun
 		body
 		trailer
 	)
+	// The section of each of b.fields, looked up once, or -1 for a raw
+	// counter, dropped when the groups carry their own.
+	var small [64]int8
+	sections := small[:0]
+	for _, f := range b.fields {
+		sec := int8(-1)
+		if !b.managedCounter(f.Tag, b.scratch) {
+			sec = int8(b.section(f.Tag))
+		}
+		sections = append(sections, sec)
+	}
 	for _, section := range [...]int{header, body, trailer} {
 		if section == trailer {
 			// In the order registered, the standard trailer's, whatever
 			// the order the fields were set in: SignatureLength (93) must
 			// precede Signature (89).
 			for _, tag := range b.trailer {
-				for _, f := range b.fields {
-					if f.Tag == tag && b.section(tag) == trailer && !b.managedCounter(tag, b.scratch) {
+				for i, f := range b.fields {
+					if f.Tag == tag && sections[i] == trailer {
 						dst = appendChecked(dst, f, p, &prev, &bad)
 					}
 				}
 			}
 			continue
 		}
-		for _, f := range b.fields {
-			// A raw counter is dropped when the groups carry their own.
-			if b.section(f.Tag) == section && !b.managedCounter(f.Tag, b.scratch) {
+		for i, f := range b.fields {
+			if int(sections[i]) == section {
 				dst = appendChecked(dst, f, p, &prev, &bad)
 			}
 		}

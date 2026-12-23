@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -573,5 +574,28 @@ func TestBuilder_BuildWritesSOH(t *testing.T) {
 	buf := make([]byte, 0, 256)
 	if allocs := testing.AllocsPerRun(100, func() { buf = b.AppendTo(buf[:0]) }); allocs != 0 {
 		t.Errorf("AppendTo of a value holding SOH: %v allocations, want 0", allocs)
+	}
+}
+
+// Fields go to their sections, and raw counters are dropped, however many
+// there are.
+func TestBuilder_ManyFields(t *testing.T) {
+	b := NewBuilder("FIX.4.4", "D")
+	b.SetSections([]int{49}, []int{93, 89}, nil)
+	b.SetGroups(func(dst []Field) []Field {
+		return append(dst, Field{Tag: 453, Value: []byte("1")}, Field{Tag: 448, Value: []byte("P")})
+	}, 453)
+	var want strings.Builder
+	want.WriteString("49=S\x01")
+	b.SetString(89, "x")
+	for tag := 9001; tag <= 9100; tag++ {
+		b.SetInt(tag, tag)
+		want.WriteString(strings.ReplaceAll("T=T\x01", "T", strconv.Itoa(tag)))
+	}
+	b.SetInt(453, 7).SetInt(93, 1).SetString(49, "S")
+	want.WriteString("453=1\x01448=P\x0193=1\x0189=x\x01")
+	got, err := b.AppendBody(nil, nil, nil)
+	if err != nil || string(got) != want.String() {
+		t.Errorf("AppendBody = %q, %v; want %q", got, err, want.String())
 	}
 }
