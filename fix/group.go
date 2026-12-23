@@ -2,6 +2,8 @@ package fix
 
 import (
 	"iter"
+	"math/bits"
+	"math/rand/v2"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -94,7 +96,7 @@ type GroupSpec struct {
 
 	// index maps a tag to its position in Tags, or to -1-i for the counter of
 	// Nested[i], for specs of at least indexedSpec tags and groups.
-	index atomic.Pointer[map[int]int]
+	index atomic.Pointer[tagIndex]
 }
 
 // indexedSpec is the number of tags and nested groups from which a spec
@@ -102,6 +104,50 @@ type GroupSpec struct {
 // fast, and a crafted dictionary cannot make a wide group cost quadratic
 // time per entry above it.
 const indexedSpec = 16
+
+// tagIndex maps tags to values, faster than a map: with open addressing and
+// linear probing, at most half full, tags hashed by multiply-shift with a
+// random multiplier, for a crafted dictionary not to make them collide, as
+// the dictionary package's tagTable.
+type tagIndex struct {
+	slots []tagSlot
+	shift uint
+	mul   uint64
+}
+
+type tagSlot struct {
+	tag, v int
+	used   bool
+}
+
+// newTagIndex returns an index for up to n tags.
+func newTagIndex(n int) *tagIndex {
+	size := 8
+	for size < 2*n {
+		size <<= 1
+	}
+	return &tagIndex{slots: make([]tagSlot, size), shift: uint(64 - bits.TrailingZeros(uint(size))), mul: rand.Uint64() | 1}
+}
+
+// set maps tag to v, replacing its value if it has one.
+func (t *tagIndex) set(tag, v int) {
+	i := int(uint64(tag) * t.mul >> t.shift)
+	for t.slots[i].used && t.slots[i].tag != tag {
+		i = (i + 1) & (len(t.slots) - 1)
+	}
+	t.slots[i] = tagSlot{tag: tag, v: v, used: true}
+}
+
+// get returns the value of tag, and whether it has one.
+func (t *tagIndex) get(tag int) (int, bool) {
+	for i := int(uint64(tag) * t.mul >> t.shift); ; i = (i + 1) & (len(t.slots) - 1) {
+		if e := &t.slots[i]; !e.used {
+			return 0, false
+		} else if e.tag == tag {
+			return e.v, true
+		}
+	}
+}
 
 // find returns the position of tag in s.Tags, or -1, and the index in
 // s.Nested of the group whose counter is tag, or -1. A nested counter takes
@@ -115,17 +161,17 @@ func (s *GroupSpec) find(tag int) (k, child int) {
 	}
 	idx := s.index.Load()
 	if idx == nil {
-		m := make(map[int]int, len(s.Tags)+len(s.Nested))
+		m := newTagIndex(len(s.Tags) + len(s.Nested))
 		for k := len(s.Tags) - 1; k >= 0; k-- { // the first position wins
-			m[s.Tags[k]] = k
+			m.set(s.Tags[k], k)
 		}
 		for c := len(s.Nested) - 1; c >= 0; c-- {
-			m[s.Nested[c].Counter] = -1 - c
+			m.set(s.Nested[c].Counter, -1-c)
 		}
-		s.index.CompareAndSwap(nil, &m)
+		s.index.CompareAndSwap(nil, m)
 		idx = s.index.Load()
 	}
-	switch v, ok := (*idx)[tag]; {
+	switch v, ok := idx.get(tag); {
 	case !ok:
 		return -1, -1
 	case v < 0:
