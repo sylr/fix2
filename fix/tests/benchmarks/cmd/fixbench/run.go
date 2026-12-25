@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -209,18 +210,16 @@ func (p *proc) usage(ctx context.Context) (time.Duration, error) {
 
 // stop closes the agent's stdin and waits for it to exit, successfully.
 func (p *proc) stop(ctx context.Context) error {
+	var hwmErr error // reported after p's own: it has none once it exited
 	if runtime.GOOS == "linux" {
-		var err error
-		if p.hwm, err = readHWM(p.cmd.Process.Pid); err != nil {
-			return fmt.Errorf("%s: %w", p, err)
-		}
+		p.hwm, hwmErr = readHWM(p.cmd.Process.Pid)
 	}
 	p.stdin.Close()
 	for {
 		select {
 		case l, ok := <-p.lines:
 			if !ok {
-				if err := p.wait(); err != nil {
+				if err := cmp.Or(p.wait(), hwmErr); err != nil {
 					return fmt.Errorf("%s: %w", p, err)
 				}
 				return nil
@@ -278,18 +277,28 @@ func readHWM(pid int) (int64, error) {
 	if err != nil {
 		return 0, err
 	}
-	for l := range strings.Lines(string(b)) {
+	hwm, err := parseHWM(string(b))
+	if err != nil {
+		return 0, fmt.Errorf("%s: %w", path, err)
+	}
+	return hwm, nil
+}
+
+// parseHWM returns the VmHWM of a /proc/<pid>/status, in bytes. A process
+// which exited has none.
+func parseHWM(status string) (int64, error) {
+	for l := range strings.Lines(status) {
 		v, ok := strings.CutPrefix(l, "VmHWM:")
 		if !ok {
 			continue
 		}
 		kib, err := strconv.ParseInt(strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(v), "kB")), 10, 64)
 		if err != nil {
-			return 0, fmt.Errorf("%s: VmHWM: %w", path, err)
+			return 0, fmt.Errorf("VmHWM: %w", err)
 		}
 		return kib * 1024, nil
 	}
-	return 0, fmt.Errorf("%s: no VmHWM", path) // the process exited
+	return 0, errors.New("no VmHWM")
 }
 
 // prefixWriter prefixes each line written to w.
