@@ -602,9 +602,9 @@ func TestWideGroupEntryIsLinear(t *testing.T) {
 func TestSpecIndex(t *testing.T) {
 	// Specs from indexedSpec tags and groups on look tags up in an index;
 	// it must agree with scanning, nested counters first.
-	// Each spec holds n+1 tags and one nested group: n+2 in all, 15 and 16
-	// around indexedSpec, then 42.
-	for _, n := range []int{indexedSpec - 3, indexedSpec - 2, 40} {
+	// Each spec holds n+2 tags and one nested group: n+3 in all, 15 and 16
+	// around indexedSpec, then 43.
+	for _, n := range []int{indexedSpec - 4, indexedSpec - 3, 40} {
 		child := &GroupSpec{Counter: 900, Delim: 901, Tags: []int{901}}
 		tags := []int{100}
 		for i := 1; i < n; i++ {
@@ -739,5 +739,43 @@ func TestWideSpecScratchReuse(t *testing.T) {
 	want := testing.AllocsPerRun(100, func() { m.GroupsOf(&GroupSpec{Counter: 1, Delim: 1000, Tags: wide.Tags[:255]}) })
 	if allocs := testing.AllocsPerRun(100, func() { m.GroupsOf(wide) }); allocs > want {
 		t.Errorf("GroupsOf with 40 touched words allocated %v times, want at most %v", allocs, want)
+	}
+}
+
+// An index is not kept with a multiplier which clusters its tags.
+func TestTagIndex_Clustering(t *testing.T) {
+	for _, n := range []int{indexedSpec, 64, 4096} {
+		s := &GroupSpec{Counter: 1, Delim: 1000, Tags: make([]int, n)}
+		for i := range s.Tags {
+			s.Tags[i] = 1000 + i
+		}
+		x := newTagIndex(s)
+		// This one maps consecutive tags to a few slots.
+		const bad = 1<<50 + 1
+		if n == 4096 && x.fill(s, bad, true) {
+			t.Errorf("%d tags: a clustering multiplier was accepted", n)
+		}
+		// Unbounded, it still finds every tag.
+		if !x.fill(s, bad, false) {
+			t.Fatalf("%d tags: not filled", n)
+		}
+		for i, tag := range s.Tags {
+			if v, ok := x.get(tag); !ok || v != i {
+				t.Fatalf("%d tags: get(%d) = %d, %t, want %d", n, tag, v, ok, i)
+			}
+		}
+		for range 200 {
+			x := newTagIndex(s)
+			probes := 0
+			for _, tag := range s.Tags {
+				i := int(uint64(tag) * x.mul >> x.shift)
+				for probes++; x.slots[i].tag != tag; probes++ {
+					i = (i + 1) & (len(x.slots) - 1)
+				}
+			}
+			if probes > 2*n {
+				t.Fatalf("%d tags: %d probes to find them all, want at most %d", n, probes, 2*n)
+			}
+		}
 	}
 }

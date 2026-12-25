@@ -27,7 +27,8 @@ import (
 // which a dictionary cannot know: it cannot be crafted to make its tags
 // collide and building its tables quadratic. Multiply-shift is not enough
 // for constant expected probes on every key set, but structured sets cost at
-// most logarithmically many, and tables stay at most half full.
+// most logarithmically many over the multipliers, those which cluster a
+// table's tags are not kept, and tables stay at most half full.
 type tagTable struct {
 	entries []tagEntry
 	shift   uint
@@ -60,22 +61,40 @@ const (
 	sectionAny
 )
 
+// tableTries is the number of multipliers newTagTable tries. One in some
+// tens clusters even consecutive tags, up to hundreds of probes a lookup, for
+// as long as the table lives: all of them doing so is out of the question.
+const tableTries = 16
+
 // newTagTable returns a table holding entries, keyed by their tags.
 func newTagTable(entries map[int]tagEntry) tagTable {
-	size := 8
-	for size < 2*len(entries) {
-		size <<= 1
+	// The power of two at least twice their number: computed, as doubling an
+	// int up to it could overflow and never end.
+	log := max(3, bits.Len(uint(max(len(entries), 1)-1))+1)
+	t := tagTable{entries: make([]tagEntry, 1<<log), shift: uint(64 - log)}
+	for try := 1; !t.fill(entries, rand.Uint64()|1, try < tableTries); try++ {
 	}
-	t := tagTable{entries: make([]tagEntry, size), shift: uint(64 - bits.TrailingZeros(uint(size))), mul: rand.Uint64() | 1}
+	return t
+}
+
+// fill fills t with entries, hashed with mul. If bounded, it gives up,
+// returning false, once they take more than two probes each on average.
+func (t *tagTable) fill(entries map[int]tagEntry, mul uint64, bounded bool) bool {
+	clear(t.entries)
+	t.mul = mul
+	probes := 2 * len(entries)
 	for tag, e := range entries {
 		e.tag, e.used = tag, true
 		i := t.index(tag)
-		for t.entries[i].used {
-			i = (i + 1) & (size - 1)
+		for probes--; t.entries[i].used; probes-- {
+			if bounded && probes < 0 {
+				return false
+			}
+			i = (i + 1) & (len(t.entries) - 1)
 		}
 		t.entries[i] = e
 	}
-	return t
+	return !bounded || probes >= 0
 }
 
 // index returns the slot where looking tag up starts.

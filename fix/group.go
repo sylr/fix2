@@ -107,8 +107,8 @@ const indexedSpec = 16
 
 // tagIndex maps tags to values, faster than a map: with open addressing and
 // linear probing, at most half full, tags hashed by multiply-shift with a
-// random multiplier, for a crafted dictionary not to make them collide, as
-// the dictionary package's tagTable.
+// random odd multiplier, which a crafted dictionary cannot know, as the
+// dictionary package's tagTable.
 type tagIndex struct {
 	slots []tagSlot
 	shift uint
@@ -120,22 +120,54 @@ type tagSlot struct {
 	used   bool
 }
 
-// newTagIndex returns an index for up to n tags.
-func newTagIndex(n int) *tagIndex {
-	size := 8
-	for size < 2*n {
-		size <<= 1
+// indexTries is the number of multipliers newTagIndex tries. One in some
+// tens clusters even consecutive tags, up to hundreds of probes a lookup, for
+// as long as the index lives: all of them doing so is out of the question.
+const indexTries = 16
+
+// newTagIndex returns the index of the tags and nested groups of s.
+func newTagIndex(s *GroupSpec) *tagIndex {
+	// The power of two at least twice their number: computed, as doubling an
+	// int up to it could overflow and never end.
+	n := len(s.Tags) + len(s.Nested)
+	log := max(3, bits.Len(uint(max(n, 1)-1))+1)
+	t := &tagIndex{slots: make([]tagSlot, 1<<log), shift: uint(64 - log)}
+	for try := 1; ; try++ {
+		if t.fill(s, rand.Uint64()|1, try < indexTries) {
+			return t
+		}
 	}
-	return &tagIndex{slots: make([]tagSlot, size), shift: uint(64 - bits.TrailingZeros(uint(size))), mul: rand.Uint64() | 1}
 }
 
-// set maps tag to v, replacing its value if it has one.
-func (t *tagIndex) set(tag, v int) {
-	i := int(uint64(tag) * t.mul >> t.shift)
-	for t.slots[i].used && t.slots[i].tag != tag {
-		i = (i + 1) & (len(t.slots) - 1)
+// fill fills t with the tags and nested groups of s, hashed with mul. If
+// bounded, it gives up, returning false, once they take more than two probes
+// each on average.
+func (t *tagIndex) fill(s *GroupSpec, mul uint64, bounded bool) bool {
+	clear(t.slots)
+	t.mul = mul
+	probes := 2 * (len(s.Tags) + len(s.Nested))
+	set := func(tag, v int) bool {
+		i := int(uint64(tag) * t.mul >> t.shift)
+		for probes--; t.slots[i].used && t.slots[i].tag != tag; probes-- {
+			if bounded && probes < 0 {
+				return false
+			}
+			i = (i + 1) & (len(t.slots) - 1)
+		}
+		t.slots[i] = tagSlot{tag: tag, v: v, used: true}
+		return !bounded || probes >= 0
 	}
-	t.slots[i] = tagSlot{tag: tag, v: v, used: true}
+	for k := len(s.Tags) - 1; k >= 0; k-- { // the first position wins
+		if !set(s.Tags[k], k) {
+			return false
+		}
+	}
+	for c := len(s.Nested) - 1; c >= 0; c-- {
+		if !set(s.Nested[c].Counter, -1-c) {
+			return false
+		}
+	}
+	return true
 }
 
 // get returns the value of tag, and whether it has one.
@@ -161,14 +193,7 @@ func (s *GroupSpec) find(tag int) (k, child int) {
 	}
 	idx := s.index.Load()
 	if idx == nil {
-		m := newTagIndex(len(s.Tags) + len(s.Nested))
-		for k := len(s.Tags) - 1; k >= 0; k-- { // the first position wins
-			m.set(s.Tags[k], k)
-		}
-		for c := len(s.Nested) - 1; c >= 0; c-- {
-			m.set(s.Nested[c].Counter, -1-c)
-		}
-		s.index.CompareAndSwap(nil, m)
+		s.index.CompareAndSwap(nil, newTagIndex(s))
 		idx = s.index.Load()
 	}
 	switch v, ok := idx.get(tag); {
