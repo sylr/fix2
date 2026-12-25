@@ -17,6 +17,7 @@ type Builder struct {
 	fields      []Field // body fields, values in arena
 	arena       []byte  // owns the field values; reused by Reset
 	scratch     []Field // group fields of the last serialization, reused
+	sections    []int8  // the sections of fields as last serialized, reused
 	onReset     func()  // clears the generated builder's state, see OnReset
 
 	groups   func(dst []Field) []Field // appends repeating groups, see SetGroups
@@ -390,8 +391,7 @@ func (b *Builder) appendBody(dst []byte, extra []Field, p *Profile, reserved fun
 	)
 	// The section of each of b.fields, looked up once, or -1 for a raw
 	// counter, dropped when the groups carry their own.
-	var small [64]int8
-	sections := small[:0]
+	sections := b.sections[:0]
 	for _, f := range b.fields {
 		sec := int8(-1)
 		if !b.managedCounter(f.Tag, b.scratch) {
@@ -399,6 +399,7 @@ func (b *Builder) appendBody(dst []byte, extra []Field, p *Profile, reserved fun
 		}
 		sections = append(sections, sec)
 	}
+	b.sections = sections
 	for _, section := range [...]int{header, body, trailer} {
 		if section == trailer {
 			// In the order registered, the standard trailer's, whatever

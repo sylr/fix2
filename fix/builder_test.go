@@ -598,4 +598,10 @@ func TestBuilder_ManyFields(t *testing.T) {
 	if err != nil || string(got) != want.String() {
 		t.Errorf("AppendBody = %q, %v; want %q", got, err, want.String())
 	}
+	b.SetGroups(nil)
+	buf := b.AppendTo(nil)
+	buf = append(buf, make([]byte, 16)...)
+	if allocs := testing.AllocsPerRun(100, func() { buf = b.AppendTo(buf[:0]) }); allocs != 0 {
+		t.Errorf("AppendTo of %d fields: %v allocs, want 0", len(b.fields), allocs)
+	}
 }
