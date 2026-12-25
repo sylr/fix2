@@ -55,9 +55,9 @@ followed and what each toleration relaxes.
     ResendRequest) beyond the last few and a minimum age, and any written
     beyond a bound;
   - schedules (`fix/session/schedule`) with boundaries fired on time;
-  - stores (`fix/session/store`: in memory, and SQLite in
-    `contribs/store/sqlite3`), transports
-    (`transport`: TCP, TLS, in-memory), logging through `log/slog`
+  - stores (`fix/session/store`: in memory, SQLite in
+    `contribs/store/sqlite3` and PostgreSQL in `contribs/store/postgres`),
+    transports (`transport`: TCP, TLS, in-memory), logging through `log/slog`
     (zerolog and zap through their slog handlers) and a redacting message
     observer;
   - Reject and Logout texts that start with the specification's wording and
@@ -204,6 +204,24 @@ waiting for the disk, and `Sync`, which the session calls before it writes,
 flushes the write-ahead log once for all the messages stored since. `New`
 takes a `*sql.DB` the application opened itself.
 
+### store/postgres
+
+A `fix/session/store` keeping sessions in a PostgreSQL database, through
+[pgx](https://github.com/jackc/pgx): a session resumes after the process
+restarts, on another host if need be. One database, and one pool, serve any
+number of sessions, each under a key of its own; the tables are prefixed
+with `fix2_`:
+
+    pool, err := pgxpool.New(ctx, "postgres://fix2@db/fix2")
+    s, err := initiator.Add(session.Config{ID: id, Store: postgres.New(pool, id.String()), ...}, dialer)
+
+Every write is one round trip, once prepared on its connection, and its
+commit does not wait for the server's disk; `Sync` waits for it once for
+all the messages stored since. Opening a session takes it over from the
+process that had it: a standby can start without the other's consent. Its
+tests run a PostgreSQL server of their own, from the programs in
+`FIX2_POSTGRES_BIN` or on the `PATH`, and are skipped without one.
+
 ## Testing
 
 `make test` runs the module's tests and `make test-contribs` the contribs';
@@ -268,7 +286,8 @@ by a Nix flake: `cd fix/tests/benchmarks && nix develop -c make bench`.
 
 [docs/operations.md](docs/operations.md) says what a deployment has to size,
 configure and watch: memory, authentication, TLS, what the logs hold, audit
-trails, the SQLite store's disk, and a disk that stops answering.
+trails, the SQLite store's disk, the PostgreSQL store's server, and a disk
+that stops answering.
 
 ## License
 

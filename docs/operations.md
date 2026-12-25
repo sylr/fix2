@@ -2,7 +2,8 @@
 
 What a deployment has to size, configure and watch: memory,
 authentication, transport security, what the logs hold, audit trails, the
-SQLite store, a disk that stops answering, and restarting an acceptor.
+SQLite and PostgreSQL stores, a disk that stops answering, and restarting
+an acceptor.
 Defaults are those of `session.Config` (`github.com/sylr/fix2/fix/session`)
 when a field is left at zero.
 
@@ -35,7 +36,7 @@ bursts.
 The **store** is not among these: `memstore` keeps every message sent in
 memory until the sequence numbers are reset, unless `Config.Retention`
 evicts them (it needs a store implementing `store.Truncater`, which
-`memstore` and the SQLite store do). A session sending all day on
+`memstore`, the SQLite and the PostgreSQL stores do). A session sending all day on
 `memstore` without retention grows by every message it sends. Size the
 retention against how far back counterparties may ask for resends, and see
 [the SQLite store](#the-sqlite-store) for what retention does not evict.
@@ -266,6 +267,60 @@ mode, through cgo (`github.com/mattn/go-sqlite3`).
     its structure, not transactions lost whole: reconcile the sessions'
     sequence numbers and messages with the counterparty, and with your own
     records, before adding the sessions again or restarting the process.
+
+## The PostgreSQL store
+
+`contribs/store/postgres` keeps sessions in a PostgreSQL database, through
+`github.com/jackc/pgx/v5`.
+
+- **One store per session key at a time.** Opening a key takes it over: the
+  store that had it, in this process or another, fails its next write,
+  `Sync` or replay with `store.ErrSeqMismatch`, which halts its session.
+  Only a batch whose `Sync` the server committed before the takeover may
+  still be sent after it. Two processes configured with the same session, each
+  restarted when it halts, take it from each other in turn.
+- **Connections.** A store holds a connection of the pool only for the time
+  of a query, so sessions can share a pool smaller than their number. A
+  write waits for one under its session's lock, 15 seconds at most, then
+  fails with nothing written, and the connection to the counterparty drops:
+  leave the pool to the stores if the application holds connections long.
+- **Latency.** Every message sent, and each record of messages received,
+  waits for a round trip (two, the first time on a connection) to the server under the session's lock: it bounds
+  a session's rate. Keep the server close.
+- **Durability.** Writes commit with `synchronous_commit = off`: a crash of
+  the process does not lose them, a crash of the server may lose those since
+  the last `Sync`, which the session calls before writing what it stored.
+  `Sync` commits at the `synchronous_commit` configured, or `on` if that is
+  `off`. `fsync = off` voids all of this.
+- **Failover.** For a standby to take over with every message sent, it must
+  be one `synchronous_standby_names` waits for, with `synchronous_commit`
+  at `on` or `remote_apply`: `local` waits for no standby, and
+  `remote_write` not for its disk. Otherwise a failover can lose messages
+  already sent, and their sequence numbers be used again. Do not cancel a
+  `Sync` waiting for a standby (`pg_cancel_backend`): PostgreSQL then
+  answers that it committed, with a warning only, and the store takes the
+  messages as replicated.
+- **A server restarting, or a connection lost**, is not an error as such: a
+  write whose answer is lost is looked up on a new connection, and written
+  again if it was not committed. If the server does not come back within 15
+  seconds, the write's outcome is unknown (`store.ErrUnknownOutcome`) and
+  the session halts, unless it was recording the messages received, or
+  evicting old ones: the store then settles it once the server is back.
+  Only a write under way, or on a connection
+  used within the last second, is exposed: others fail with nothing
+  written, and the session reconnects until the server is back.
+- **A server that crashed or failed over** may have lost commits no `Sync`
+  covered. The store's next write or `Sync` finds out and the session halts
+  (`store.ErrSeqMismatch`). If every `Sync` was honoured, what was lost was
+  never sent: add the session again, and it carries on from the database,
+  asking the counterparty again for the messages whose receipt was lost:
+  the application may see those twice.
+- **Vacuum.** The session's row is updated for every message, and
+  `Retention` deletes messages as it goes: leave autovacuum on. A replay
+  holds no transaction open while it waits for the counterparty.
+- **Schema.** `Open` creates the tables in the first schema of the
+  `search_path`; a role that may not needs them created by another, and
+  `SELECT`, `INSERT`, `UPDATE` and `DELETE` on them.
 
 ## A disk that stops answering
 
