@@ -172,7 +172,7 @@ func TestRetransmissionBatches(t *testing.T) {
 
 	// The second request rejected OutOfRange after a late batch of the
 	// first delivered what it asks for, all of it or some: only what is
-	// still unresolved is lost, the frontier never moving back.
+	// still unresolved is checked for loss, the frontier never moving back.
 	t.Run("rejection after a late batch, all delivered", func(t *testing.T) {
 		r, h := start(t, 50*time.Millisecond)
 		rr := r.request(2, 6)
@@ -202,10 +202,14 @@ func TestRetransmissionBatches(t *testing.T) {
 		r.batch(rr.Timestamp, 4, 2)
 		h.messages(t, seqs(1, 5)...)
 		r.send(&codec.RestransmitReject{SessionId: r.id, RequestTimestamp: rr2.Timestamp, Code: codec.RetransmitRejectCodeOutOfRange})
-		h.messages(t, 8)
-		if l := <-lost; l != [2]uint64{6, 2} {
-			t.Fatalf("lost %v, want 6 to 7", l)
+		// Only 6 was evicted. The late batch already supplied 4 and 5.
+		probe := r.request(6, 1)
+		r.send(&codec.RestransmitReject{SessionId: r.id, RequestTimestamp: probe.Timestamp, Code: codec.RetransmitRejectCodeOutOfRange})
+		if l := <-lost; l != [2]uint64{6, 1} {
+			t.Fatalf("lost %v, want only 6", l)
 		}
+		r.batch(r.request(7, 1).Timestamp, 7, 1)
+		h.messages(t, 7, 8)
 		eventually(t, func() bool { st, _ := rs.st.Open(bg, r.id); return st.State().Inbound == 8 })
 	})
 

@@ -23,8 +23,9 @@ import (
 // recordingStore logs the calls of its sessions, in order.
 type recordingStore struct {
 	store.Store
-	mu  sync.Mutex
-	ops []string
+	mu        sync.Mutex
+	ops       []string
+	afterSync func()
 }
 
 func (r *recordingStore) log(op string) {
@@ -60,7 +61,11 @@ func (s *recordingSession) SetEstablished(ctx context.Context, t time.Time) erro
 
 func (s *recordingSession) Sync(ctx context.Context) error {
 	s.r.log("Sync")
-	return s.Session.Sync(ctx)
+	err := s.Session.Sync(ctx)
+	if err == nil && s.r.afterSync != nil {
+		s.r.afterSync()
+	}
+	return err
 }
 
 // The first establishment is durable before it is acknowledged.
@@ -157,6 +162,83 @@ func TestStartupRetirement(t *testing.T) {
 		if !ss.State().Retired {
 			t.Errorf("%s not retired", id)
 		}
+	}
+}
+
+// The first Sync can still be returning while retirement starts. Keep
+// the store open and the session registered until the handshake ends.
+func TestRetireDuringEstablishment(t *testing.T) {
+	for _, disconnect := range []bool{false, true} {
+		t.Run(fmt.Sprintf("disconnect=%v", disconnect), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				synced, release := make(chan struct{}), make(chan struct{})
+				resume := sync.OnceFunc(func() { close(release) })
+				var first atomic.Bool
+				st := &recordingStore{Store: memstore.New(), afterSync: func() {
+					if first.CompareAndSwap(false, true) {
+						close(synced)
+						<-release
+					}
+				}}
+				l, h := mem.Listen("server"), newRecorder()
+				srv, stop, done := newServer(t, l, st, h, fixp.Unsequenced, nil)
+				defer func() { stop(); <-done }()
+				defer resume()
+				r := dialRaw(t, l)
+				r.negotiate(fixp.Unsequenced, "user:alice")
+				r.send(&codec.Establish{SessionId: r.id, Timestamp: nanos(time.Now()), KeepaliveInterval: 1000, Credentials: []byte("user:alice")})
+				<-synced
+				ctx, cancel := context.WithCancel(bg)
+				cancel()
+				if err := srv.Retire(ctx, r.id); !errors.Is(err, context.Canceled) {
+					t.Fatalf("Retire while waiting: %v", err)
+				}
+				retired := make(chan error, 1)
+				go func() { retired <- srv.Retire(bg, r.id) }()
+				noEvent(t, h, "during establishment")
+				if s := srv.Session(r.id); s == nil || s.State() != StateEstablishing {
+					t.Fatal("retirement overtook establishment")
+				}
+				if disconnect {
+					r.c.Close()
+				}
+				resume()
+				if !disconnect {
+					r.readTemplate(codec.EstablishmentAckTemplateID)
+					h.expect(t, "established")
+					h.expect(t, "unbound")
+				}
+				if err := <-retired; err != nil {
+					t.Fatal(err)
+				}
+				h.expect(t, "finalized")
+				noEvent(t, h, "after retirement")
+				ss, err := st.Open(bg, r.id)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer ss.Close()
+				if !ss.State().Retired || srv.Session(r.id) != nil {
+					t.Fatal("retirement incomplete")
+				}
+			})
+		})
+	}
+}
+
+func TestRetireBeforeEstablishment(t *testing.T) {
+	l, h := mem.Listen("server"), newRecorder()
+	srv, stop, done := newServer(t, l, memstore.New(), h, fixp.Unsequenced, nil)
+	defer func() { stop(); <-done }()
+	r := dialRaw(t, l)
+	r.negotiate(fixp.Unsequenced, "user:alice")
+	if err := srv.Retire(bg, r.id); err != nil {
+		t.Fatal(err)
+	}
+	h.expect(t, "finalized")
+	var rej codec.EstablishmentReject
+	if _, err := rej.Decode(r.establish(1000, codec.Optional[uint64]{}, "user:alice")); err != nil || rej.Code != codec.EstablishmentRejectCodeUnnegotiated {
+		t.Fatalf("Establish after retirement: %+v, %v", rej, err)
 	}
 }
 
@@ -461,6 +543,46 @@ func TestRetireBoundSessionWithUnboundHeld(t *testing.T) {
 		h.expect(t, "unbound")
 		h.expect(t, "finalized")
 		noEvent(t, h.recorder, "after finalization")
+	})
+}
+
+// Retire must refuse a reader callback before claiming the session.
+// The same session can still receive messages and be retired externally.
+func TestRetireFromMessage(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ready := make(chan *Server, 1)
+		result := make(chan error, 1)
+		rs := newRawSession(t, fixp.Unsequenced, fixp.Unsequenced, codec.Optional[uint64]{}, func(c *ServerConfig) {
+			c.Handler.(*recorder).onMessage = func(ctx context.Context, s *Session, msg []byte, _ Inbound) error {
+				if string(msg[8:]) == "1" {
+					ctx, cancel := context.WithCancel(ctx)
+					defer cancel()
+					result <- (<-ready).Retire(ctx, s.ID())
+				}
+				return nil
+			}
+		})
+		ready <- rs.srv
+		rs.r.send(appMsg{1, "1"})
+		rs.h.expect(t, "message")
+		select {
+		case err := <-result:
+			if !errors.Is(err, ErrRetireFromCallback) {
+				t.Fatalf("Retire from OnMessage: %v", err)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("Retire waited for OnMessage")
+		}
+		if rs.session(t).State() != StateEstablished {
+			t.Fatal("Retire claimed the session")
+		}
+		rs.r.send(appMsg{1, "2"})
+		rs.h.expect(t, "message")
+		if err := rs.srv.Retire(bg, rs.r.id); err != nil {
+			t.Fatal(err)
+		}
+		rs.h.expect(t, "unbound")
+		rs.h.expect(t, "finalized")
 	})
 }
 

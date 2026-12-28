@@ -516,8 +516,9 @@ func (s *Session) SetNextSenderSeqNum(next uint64) error {
 
 // SetNextTargetSeqNum sets the MsgSeqNum expected of the next message
 // received, as agreed with the counterparty out of band. Messages received
-// meanwhile, not yet processed, are still delivered; those held ahead of a
-// gap are dropped, their numbers belonging to the sequence replaced. A store
+// meanwhile, not yet processed, are still delivered. Their completion
+// does not advance the new sequence. Messages held ahead of a gap are
+// dropped, their numbers belonging to the sequence replaced. A store
 // failure telling the store moved on without the session halts it (see Err).
 func (s *Session) SetNextTargetSeqNum(next uint64) error {
 	if next == 0 {
@@ -535,6 +536,10 @@ func (s *Session) SetNextTargetSeqNum(next uint64) error {
 	}
 	s.st.NextTarget = next
 	s.committed = next - 1
+	if d := s.deliv; d != nil {
+		d.targetVersion++
+		d.recordedLocked(next)
+	}
 	s.ret.ackFrom = 0 // the counterparty's MsgSeqNum may go back
 	s.recov = recovery{}
 	s.clearStashLocked()

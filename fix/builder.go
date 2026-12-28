@@ -17,7 +17,7 @@ type Builder struct {
 	fields      []Field // body fields, values in arena
 	arena       []byte  // owns the field values; reused by Reset
 	scratch     []Field // group fields of the last serialization, reused
-	sections    []int8  // the sections of fields as last serialized, reused
+	sections    []int8  // scratch for more than smallSections fields
 	onReset     func()  // clears the generated builder's state, see OnReset
 
 	groups   func(dst []Field) []Field // appends repeating groups, see SetGroups
@@ -79,7 +79,18 @@ func (b *Builder) set(tag int, value []byte) {
 			return
 		}
 	}
+	b.addField(tag, value)
+}
+
+const smallSections = 64
+
+// addField reserves section scratch as the fields grow so even the first
+// AppendTo can serialize without allocating. Small messages use the stack.
+func (b *Builder) addField(tag int, value []byte) {
 	b.fields = append(b.fields, Field{Tag: tag, Value: value})
+	if len(b.fields) > smallSections && len(b.fields) > len(b.sections) {
+		b.sections = make([]int8, cap(b.fields))
+	}
 }
 
 // own copies value into the arena and returns the copy. A value replaced
@@ -119,10 +130,8 @@ func (b *Builder) SetData(lengthTag, dataTag int, value []byte) *Builder {
 	b.fields = slices.DeleteFunc(b.fields, func(f Field) bool {
 		return f.Tag == lengthTag || f.Tag == dataTag
 	})
-	b.fields = append(b.fields,
-		Field{Tag: lengthTag, Value: b.ownInt(len(value))},
-		Field{Tag: dataTag, Value: b.own(value)},
-	)
+	b.addField(lengthTag, b.ownInt(len(value)))
+	b.addField(dataTag, b.own(value))
 	return b
 }
 
@@ -171,7 +180,7 @@ func (b *Builder) Append(tag int, value []byte) *Builder {
 	if b.setManaged(tag, value) {
 		return b
 	}
-	b.fields = append(b.fields, Field{Tag: tag, Value: b.own(value)})
+	b.addField(tag, b.own(value))
 	return b
 }
 
@@ -182,7 +191,7 @@ func (b *Builder) AppendString(tag int, value string) *Builder {
 	}
 	start := len(b.arena)
 	b.arena = append(b.arena, value...)
-	b.fields = append(b.fields, Field{Tag: tag, Value: b.arena[start:len(b.arena):len(b.arena)]})
+	b.addField(tag, b.arena[start:len(b.arena):len(b.arena)])
 	return b
 }
 
@@ -191,7 +200,7 @@ func (b *Builder) AppendInt(tag int, value int) *Builder {
 	if managedTag(tag) {
 		return b.Append(tag, strconv.AppendInt(nil, int64(value), 10))
 	}
-	b.fields = append(b.fields, Field{Tag: tag, Value: b.ownInt(value)})
+	b.addField(tag, b.ownInt(value))
 	return b
 }
 
@@ -201,7 +210,7 @@ func (b *Builder) AppendFloat(tag int, value float64) *Builder {
 	if managedTag(tag) {
 		return b.Append(tag, AppendFloat(nil, value))
 	}
-	b.fields = append(b.fields, Field{Tag: tag, Value: b.ownFloat(value)})
+	b.addField(tag, b.ownFloat(value))
 	return b
 }
 
@@ -391,15 +400,18 @@ func (b *Builder) appendBody(dst []byte, extra []Field, p *Profile, reserved fun
 	)
 	// The section of each of b.fields, looked up once, or -1 for a raw
 	// counter, dropped when the groups carry their own.
-	sections := b.sections[:0]
-	for _, f := range b.fields {
+	var small [smallSections]int8
+	sections := small[:]
+	if len(b.fields) > len(sections) {
+		sections = b.sections
+	}
+	for i, f := range b.fields {
 		sec := int8(-1)
 		if !b.managedCounter(f.Tag, b.scratch) {
 			sec = int8(b.section(f.Tag))
 		}
-		sections = append(sections, sec)
+		sections[i] = sec
 	}
-	b.sections = sections
 	for _, section := range [...]int{header, body, trailer} {
 		if section == trailer {
 			// In the order registered, the standard trailer's, whatever

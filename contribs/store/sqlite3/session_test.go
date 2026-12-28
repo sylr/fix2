@@ -93,3 +93,94 @@ func TestSessionRestart(t *testing.T) {
 		t.Errorf("second run: %s, want %s", got, want)
 	}
 }
+
+type rewindHandler struct {
+	session.BaseHandler
+	entered, release chan struct{}
+}
+
+func (h *rewindHandler) FromApp(_ context.Context, _ *session.Session, m *fix.Message, _ session.Inbound) error {
+	if string(m.Get(11)) == "pending" {
+		close(h.entered)
+		<-h.release
+	}
+	return nil
+}
+
+// The peer closes without sending a Logout that could advance the target.
+// Stop drains the handler and closes SQLite before the store is reopened.
+func TestSessionRewindRestart(t *testing.T) {
+	for _, tc := range []string{"pending", "caught-up"} {
+		t.Run(tc, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "session.db")
+			open := func() *sqlite3.Store {
+				st, err := sqlite3.OpenFile(path, "recovery")
+				if err != nil {
+					t.Fatal(err)
+				}
+				return st
+			}
+			st := open()
+			h := &rewindHandler{entered: make(chan struct{}), release: make(chan struct{})}
+			l := mem.Listen("acceptor")
+			defer l.Close()
+			i := session.NewInitiator(session.InitiatorOptions{ReconnectMin: time.Minute, ReconnectMax: time.Minute})
+			s, err := i.Add(session.Config{
+				ID:            session.SessionID{BeginString: session.FIX44, SenderCompID: "INI", TargetCompID: "ACC"},
+				Store:         st,
+				Handler:       h,
+				LogoutTimeout: time.Second,
+			}, l)
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			done := make(chan struct{})
+			go func() { defer close(done); _ = i.Run(ctx) }()
+			defer func() { cancel(); <-done }()
+			p := accept(t, l, 1)
+			p.expect("A")
+			p.send("A", "98", "0", "108", "30")
+			p.send("D", "11", "old")
+			waitFor(t, "checkpoint 3", func() bool {
+				state, err := st.Open(ctx)
+				return err == nil && state.NextTarget == 3
+			})
+			if tc == "pending" {
+				p.send("D", "11", "pending")
+				select {
+				case <-h.entered:
+				case <-ctx.Done():
+					close(h.release)
+					t.Fatal(ctx.Err())
+				}
+			}
+			err = s.SetNextTargetSeqNum(2)
+			close(h.release)
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := uint64(2)
+			if tc == "caught-up" {
+				p.seq = 2
+				p.send("D", "11", "replacement")
+				want = 3
+			}
+			waitFor(t, "live target", func() bool { return s.NextTargetSeqNum() == want })
+			p.conn.Close()
+			if err := s.Stop(ctx); err != nil {
+				t.Fatal(err)
+			}
+			<-s.Done()
+			restart := open()
+			defer restart.Close()
+			state, err := restart.Open(context.Background())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if state.NextTarget != want {
+				t.Errorf("NextTarget after reopen = %d, want %d", state.NextTarget, want)
+			}
+		})
+	}
+}

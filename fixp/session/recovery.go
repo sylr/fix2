@@ -73,6 +73,9 @@ type recovery struct {
 	// limit bounds the count of our requests, lowered when the peer
 	// answers RequestLimitExceeded.
 	limit uint64
+	// probeUntil is the end of a range rejected OutOfRange. Ask one at
+	// a time within it until the peer supplies a message again.
+	probeUntil uint64
 	// lastTS is the Timestamp of our last request: each is unique.
 	lastTS uint64
 	// pending is a gap the establishment found, handled once established.
@@ -132,6 +135,9 @@ func (c *conn) recover() error {
 		r.limit = uint64(s.cfg.RetransmitBatch)
 	}
 	count := min(to-from+1, r.limit, maxCount) // never the null count
+	if from <= r.probeUntil {
+		count = 1
+	}
 	ts := max(nanos(time.Now()), r.lastTS+1)
 	r.lastTS = ts
 	r.req = &request{ts: ts, from: from, count: count, next: from}
@@ -266,6 +272,7 @@ func (c *conn) deliverRecoverable(h codec.MessageHeader, msg, body []byte, inb I
 	if err := c.s.setInbound(inb.Seq, false); err != nil {
 		return errHalted
 	}
+	c.rec.probeUntil = 0
 	return nil
 }
 
@@ -380,25 +387,25 @@ func (c *conn) onRetransmitReject(h codec.MessageHeader, body []byte) error {
 	switch fixp.RetransmitRejectCode(rj.Code) {
 	case fixp.RetransmitOutOfRange:
 		r.req = nil
-		// Lost: what the rejection covers and is still unresolved, from the
-		// frontier up to the request's end or the first message held, a
-		// late batch of an older request having delivered some, or all.
-		// The frontier never moves back, nor past a number the rejection
-		// does not cover; what is left missing is asked for again.
-		from, to := s.inbound+1, q.end()
-		if len(r.held) > 0 {
-			to = min(to, r.held[0].in.Seq-1)
+		// A late batch of an older request may have advanced the frontier.
+		from := s.inbound + 1
+		if from < q.next || from > q.end() {
+			break
 		}
-		if from < q.next || from > to {
+		// Even one eviction makes Range reject the entire batch. The
+		// sender may also have considered only part of our request. Only
+		// a rejection of a single number establishes that it is lost.
+		if count > 1 {
+			r.probeUntil = q.end()
 			break
 		}
 		// Skipped only with the handler's consent.
-		if err := s.handler.OnLost(s.cbCtx, s, from, to-from+1); err != nil {
-			return &handlerError{fmt.Errorf("messages %d to %d lost (%s): %w", from, to, reason, err)}
+		if err := s.handler.OnLost(s.cbCtx, s, from, 1); err != nil {
+			return &handlerError{fmt.Errorf("message %d lost (%s): %w", from, reason, err)}
 		}
-		s.logWarn("messages lost, skipped", "from", from, "count", to-from+1, "reason", reason)
+		s.logWarn("messages lost, skipped", "from", from, "count", 1, "reason", reason)
 		// Durable: a restart must not ask the handler again.
-		if err := s.setInbound(to, true); err != nil {
+		if err := s.setInbound(from, true); err != nil {
 			return errHalted
 		}
 		if err := c.drainHeld(); err != nil {

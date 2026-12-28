@@ -30,7 +30,9 @@ type Inbound struct {
 // []byte they get are borrowed for the call. Their ctx tells the session
 // they run from a callback: a Send with it never waits for room in the
 // queue, failing with ErrQueueFull instead, and Terminate and Finish never
-// wait anyway. Embed BaseHandler for defaults.
+// wait anyway. Pass ctx to Server.Retire too: it refuses to retire this
+// session from a callback while bound. OnUnbound may retire it.
+// Embed BaseHandler for defaults.
 type Handler interface {
 	// OnEstablished tells the session is established on a connection,
 	// before any message of that connection is delivered.
@@ -69,7 +71,8 @@ type Handler interface {
 	OnGap(ctx context.Context, s *Session, from, count uint64)
 	// OnLost tells, on a Recoverable inbound flow, that the peer no longer
 	// holds its messages from to from+count-1 (RetransmitReject
-	// OutOfRange). nil skips them, durably, and goes on; an error
+	// OutOfRange). A rejected batch is checked one message at a time
+	// before reporting loss. nil skips them, durably, and goes on. An error
 	// terminates the connection, and the next establishment asks for them
 	// again. (M6)
 	OnLost(ctx context.Context, s *Session, from, count uint64) error

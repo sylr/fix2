@@ -197,10 +197,10 @@ func TestRecoverableGapFilled(t *testing.T) {
 func TestRecoverableLost(t *testing.T) {
 	for _, skip := range []bool{false, true} {
 		t.Run(fmt.Sprintf("skip=%v", skip), func(t *testing.T) {
-			var lost [2]uint64
+			var lost [][2]uint64
 			rs := newRawSession(t, fixp.Recoverable, fixp.Unsequenced, codec.Some(uint64(1)), nil)
 			rs.h.onLost = func(from, count uint64) error {
-				lost = [2]uint64{from, count}
+				lost = append(lost, [2]uint64{from, count})
 				if skip {
 					return nil
 				}
@@ -209,29 +209,62 @@ func TestRecoverableLost(t *testing.T) {
 			r := rs.r
 			r.send(&codec.Sequence{NextSeqNo: 3})
 			r.send(appMsg{1, "3"})
-			var rr codec.RetransmitRequest
-			if _, err := rr.Decode(r.readTemplate(codec.RetransmitRequestTemplateID)); err != nil || rr.FromSeqNo != 1 || rr.Count != 2 {
-				t.Fatalf("RetransmitRequest: %+v, %v", rr, err)
+			reject := func(rr codec.RetransmitRequest) {
+				r.send(&codec.RestransmitReject{SessionId: r.id, RequestTimestamp: rr.Timestamp, Code: codec.RetransmitRejectCodeOutOfRange})
 			}
-			r.send(&codec.RestransmitReject{SessionId: r.id, RequestTimestamp: rr.Timestamp, Code: codec.RetransmitRejectCodeOutOfRange})
+			reject(r.request(1, 2))
+			reject(r.request(1, 1))
 			if !skip {
 				var term codec.Terminate
 				if _, err := term.Decode(r.readTemplate(codec.TerminateTemplateID)); err != nil || string(term.Reason) != "application error" {
 					t.Fatalf("Terminate: %+v %q, %v", term, term.Reason, err)
 				}
 				rs.h.expect(t, "unbound")
-				if lost != [2]uint64{1, 2} {
+				if len(lost) != 1 || lost[0] != [2]uint64{1, 1} {
 					t.Errorf("OnLost %v", lost)
+				}
+				st, err := rs.st.Open(bg, r.id)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer st.Close()
+				if got := st.State().Inbound; got != 0 {
+					t.Fatalf("inbound after refusing loss = %d, want 0", got)
 				}
 				return
 			}
+			reject(r.request(2, 1))
 			if e := rs.h.expect(t, "message"); e.body != "3" {
 				t.Fatalf("got %v", e)
 			}
-			if lost != [2]uint64{1, 2} {
+			if len(lost) != 2 || lost[0] != [2]uint64{1, 1} || lost[1] != [2]uint64{2, 1} {
 				t.Errorf("OnLost %v", lost)
 			}
 		})
+	}
+}
+
+// The sender can reject a whole request because only its first message
+// was evicted. Resume batching as soon as the first retained message arrives.
+func TestRecoverableRetentionBoundary(t *testing.T) {
+	rs := newRawSession(t, fixp.Recoverable, fixp.Unsequenced, codec.Some(uint64(1)), nil)
+	r := rs.r
+	var lost [][2]uint64
+	rs.h.onLost = func(from, count uint64) error {
+		lost = append(lost, [2]uint64{from, count})
+		return nil
+	}
+	r.send(&codec.Sequence{NextSeqNo: 7})
+	r.send(appMsg{1, "7"})
+	for _, count := range []uint32{6, 1} {
+		rr := r.request(1, count)
+		r.send(&codec.RestransmitReject{SessionId: r.id, RequestTimestamp: rr.Timestamp, Code: codec.RetransmitRejectCodeOutOfRange})
+	}
+	r.batch(r.request(2, 1).Timestamp, 2, 1)
+	r.batch(r.request(3, 4).Timestamp, 3, 4)
+	rs.h.messages(t, seqs(2, 7)...)
+	if len(lost) != 1 || lost[0] != [2]uint64{1, 1} {
+		t.Fatalf("OnLost %v, want only 1", lost)
 	}
 }
 

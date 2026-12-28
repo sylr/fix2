@@ -231,6 +231,17 @@ EstablishmentReject.
 - A session can be re-established on a new connection, without
   negotiating again, until it is finalized (§3.4.3, §4.1).
 
+If `Server.Retire` wins the race with establishment, the server refuses
+the Establish. If establishment has already claimed the session, retirement
+waits for the handshake to fail or the connection to bind. The caller can
+cancel this wait. Once retirement claims the session, it runs to completion.
+
+Pass the handler's context to `Retire`. For the same bound session it
+returns `ErrRetireFromCallback` because the reader must finish before the
+store can record retirement. To retire from `OnMessage` or `OnEstablished`,
+notify a worker that uses its own context and return without waiting.
+Calling `Retire` directly from `OnUnbound` is safe.
+
 ### Transfer
 
 Sequence numbers are implicit (§3.5.1): a Sequence message gives the next
@@ -400,7 +411,7 @@ EstablishmentAck, and sends RetransmitRequest for it (§4.6.1):
   of the last four answered in part, coming late is told from the new
   one's by its timestamp, and taken, its messages already received dropped
   as duplicates; its RetransmitReject is left to the new request's answer,
-  whose `OutOfRange` reports lost only what is still unresolved, from the
+  whose `OutOfRange` applies only to what is still unresolved, from the
   frontier, which never moves back. The wait is bounded by the reader's
   read deadline, the peer's silence included: neither kind of peer is
   waited for for ever (see [the contradictions](#where-the-standard-contradicts-itself)).
@@ -431,9 +442,12 @@ EstablishmentAck, and sends RetransmitRequest for it (§4.6.1):
   that is not Recoverable ends the connection (§4.6.1).
 - As receiver, on RetransmitReject `RequestLimitExceeded` it asks again
   for fewer messages; on `InvalidSession` it terminates, the request
-  having carried its own session ID; on `OutOfRange` the messages are
-  lost. The handler is told their range and decides: skip them and go on,
-  or end the session. Nothing is skipped without it.
+  having carried its own session ID. An `OutOfRange` can mean that only
+  part of the batch is gone. The receiver requests the missing messages
+  in that range one at a time until the peer supplies one, then resumes
+  batching. Only a rejection of a single outstanding number goes to
+  `OnLost`. Returning nil skips that number durably. An error terminates
+  the connection and the next establishment asks for it again.
 
 ### Idempotent flow
 

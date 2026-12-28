@@ -26,13 +26,14 @@ const (
 // item is a unit of work for the delivery goroutine, in the order the
 // session produced them.
 type item struct {
-	kind  itemKind
-	gen   uint64
-	seq   uint64
-	end   uint64
-	frame []byte // itemApp: the message, a pooled copy
-	in    Inbound
-	err   error
+	kind          itemKind
+	gen           uint64
+	targetVersion uint64 // manual changes of NextTarget within gen
+	seq           uint64
+	end           uint64
+	frame         []byte // itemApp: the message, a pooled copy
+	in            Inbound
+	err           error
 	// withheld tells, for itemLoss, that its end, worked out from a
 	// MsgSeqNum received, may show a credential: it is not logged.
 	withheld bool
@@ -73,6 +74,9 @@ type delivery struct {
 	// Guarded by the session's lock.
 	persisted, persistedGen uint64
 	failed                  bool
+	// A manual change replaces only the inbound sequence. Items already
+	// queued or running still reach the handler, but belong to its old version.
+	targetVersion uint64 // guarded by the session's lock
 }
 
 func newDelivery(s *Session) *delivery {
@@ -81,8 +85,9 @@ func newDelivery(s *Session) *delivery {
 	return d
 }
 
-// push queues it.
+// push queues it with the session's lock held.
 func (d *delivery) push(it item) {
+	it.targetVersion = d.targetVersion
 	d.mu.Lock()
 	d.items = append(d.items, it)
 	d.size += cap(it.frame)
@@ -330,7 +335,7 @@ func (d *delivery) process(it item) {
 		d.releaseFrame(it.frame)
 	}
 	s.mu.Lock()
-	if it.gen == s.st.Generation && it.seq > s.committed {
+	if it.gen == s.st.Generation && it.targetVersion == d.targetVersion && it.seq > s.committed {
 		s.committed = it.seq
 	}
 	s.mu.Unlock()
@@ -354,7 +359,7 @@ func (d *delivery) deliver(ctx context.Context, it item) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.c == nil || it.gen != s.st.Generation {
+	if s.c == nil || it.gen != s.st.Generation || it.targetVersion != d.targetVersion {
 		s.log.LogAttrs(context.Background(), slog.LevelWarn, "handler rejected a message after the connection or sequence changed: not sent",
 			slog.Uint64("seq", it.seq), slog.Any("error", err))
 		return
@@ -417,6 +422,13 @@ func (d *delivery) messagesAhead() bool {
 	return false
 }
 
+// recordedLocked remembers a successful SetNextTarget, including a manual
+// change that supersedes a failed checkpoint.
+func (d *delivery) recordedLocked(next uint64) {
+	d.persisted, d.persistedGen, d.failed = next, d.s.st.Generation, false
+	d.holdLocked(0)
+}
+
 // persistLocked is persist with the session's lock held.
 //
 // Received messages are processed at least once: a restart processes again
@@ -444,8 +456,7 @@ func (d *delivery) persistLocked(force bool) error {
 	}
 	err := s.storeLocked(func() error { return s.store.SetNextTarget(context.Background(), s.st.Generation, next) })
 	if err == nil {
-		d.persisted, d.failed = next, false
-		d.holdLocked(0)
+		d.recordedLocked(next)
 		return nil
 	}
 	if !d.failed {

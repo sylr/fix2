@@ -126,6 +126,9 @@ type Session struct {
 	out, in fixp.FlowType
 	st      store.Session // nil until negotiated
 	conn    *conn
+	// establishing spans the server's claim through the acknowledgment
+	// and binding, or until establishment fails. Retirement waits for it.
+	establishing chan struct{}
 	// unbinding closes after OnUnbound returns, admitting the next
 	// establishment. Retirement can persist as soon as the connection ends.
 	unbinding chan struct{}
@@ -563,10 +566,20 @@ func (s *Session) closeStore() {
 	}
 }
 
+// endEstablishLocked releases any retirement waiting for the server to
+// bind the connection or abandon the attempt.
+func (s *Session) endEstablishLocked() {
+	if s.establishing != nil {
+		close(s.establishing)
+		s.establishing = nil
+	}
+}
+
 // run runs the session on c until c ends; ctx ending terminates it
 // gracefully, with reason.
 func (s *Session) run(ctx context.Context, c *conn, reason string) {
 	s.mu.Lock()
+	s.endEstablishLocked()
 	if s.state == StateStopped || s.state == StateFinalized {
 		s.mu.Unlock()
 		c.close(ErrStopped)

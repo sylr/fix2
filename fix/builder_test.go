@@ -577,6 +577,34 @@ func TestBuilder_BuildWritesSOH(t *testing.T) {
 	}
 }
 
+// Give the warm-up its own builder so the first append and growth past
+// the previous field count are measured too.
+func TestBuilder_AppendToFirstUse(t *testing.T) {
+	const runs = 100
+	var builders [runs + 1]*Builder
+	for i := range builders {
+		builders[i] = NewBuilder("FIX.4.4", "D")
+		builders[i].SetSections([]int{49}, nil, nil)
+		builders[i].SetString(49, "S")
+	}
+	buf := make([]byte, 0, 4096)
+	for _, n := range []int{10, smallSections + 1, 200, 200} {
+		for _, b := range builders {
+			for len(b.fields) < n {
+				b.AppendInt(9000+len(b.fields), 1)
+			}
+		}
+		i := 0
+		allocs := testing.AllocsPerRun(runs, func() {
+			buf = builders[i].AppendTo(buf[:0])
+			i++
+		})
+		if allocs != 0 {
+			t.Errorf("AppendTo of %d fields: %v allocs, want 0", n, allocs)
+		}
+	}
+}
+
 // Fields go to their sections, and raw counters are dropped, however many
 // there are.
 func TestBuilder_ManyFields(t *testing.T) {

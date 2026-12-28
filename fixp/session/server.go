@@ -201,11 +201,20 @@ func (srv *Server) Sessions() []*Session {
 // ErrNoSession is a Retire of a session the server does not have.
 var ErrNoSession = errors.New("fixp/session: no such session")
 
+// ErrRetireFromCallback means Retire would wait for the caller's own
+// session callback to finish. The session remains available to retire.
+var ErrRetireFromCallback = errors.New("fixp/session: cannot retire a bound session from its callback")
+
 // Retire ends a session administratively, as an abandoned one: it is
 // terminated if established, then finalized as it is, its flows not
 // finished, durably (store.State.Retired). Its ID stays refused until
-// forgotten (ServerConfig.Retention). Once begun, a retirement completes,
-// ctx done or not: its waits are bounded by the write and store timeouts.
+// forgotten (ServerConfig.Retention). Retire waits for an establishment
+// already in progress, or for ctx to end. Once claimed, retirement completes
+// even if ctx ends. The write and store timeouts bound I/O.
+//
+// The reader's callbacks must return before the connection can end. Pass
+// their context through: Retire returns ErrRetireFromCallback for the same
+// bound session. To request retirement, notify a worker and return promptly.
 // Retirement can complete while OnUnbound runs, including when retiring
 // an established session. OnFinalized follows once OnUnbound returns.
 func (srv *Server) Retire(ctx context.Context, id fixp.SessionID) error {
@@ -215,22 +224,38 @@ func (srv *Server) Retire(ctx context.Context, id fixp.SessionID) error {
 	if s == nil {
 		return ErrNoSession
 	}
-	return srv.retireSession(s, "session retired", false)
+	return srv.retireSession(ctx, s, "session retired", false)
 }
 
 // retireSession retires s; automatic, only if it is unbound and was never
 // established. Once claimed, the retirement completes whatever happens to
 // the caller: half done, a restart would resurrect the session.
-func (srv *Server) retireSession(s *Session, reason string, automatic bool) error {
+func (srv *Server) retireSession(ctx context.Context, s *Session, reason string, automatic bool) error {
+	fromCallback := ctx.Value(callbackKey{}) == s
 	// The claim, under the lock the establishment takes to leave
 	// StateUnbound: one of them wins.
 	s.mu.Lock()
+	for !automatic && s.establishing != nil {
+		// The handshake still uses the store and may write a successful
+		// answer. Once it binds, c.unbound covers the rest of its use.
+		done := s.establishing
+		s.mu.Unlock()
+		select {
+		case <-done:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+		s.mu.Lock()
+	}
 	c, st := s.conn, s.st
 	switch {
 	case s.state == StateFinalized || s.state == StateFinalizing || st == nil:
 		// Finalizing: its connection's end finalizes it, OnFinalized once.
 		s.mu.Unlock()
 		return ErrNoSession
+	case c != nil && fromCallback:
+		s.mu.Unlock()
+		return ErrRetireFromCallback
 	case automatic && s.state == StateEstablishing && idle(s, st):
 		s.mu.Unlock()
 		return errEstablishing
@@ -333,7 +358,7 @@ func (srv *Server) scheduleRetirement(s *Session, negotiatedAt time.Time) {
 		t.Stop() // replaced
 	}
 	srv.retire[s] = time.AfterFunc(max(d, 0), func() {
-		if errors.Is(srv.retireSession(s, "never established", true), errEstablishing) {
+		if errors.Is(srv.retireSession(context.Background(), s, "never established", true), errEstablishing) {
 			// Retired later if the establishment fails.
 			srv.scheduleRetirement(s, time.Now())
 		}
@@ -646,9 +671,11 @@ func (srv *Server) establish(ctx context.Context, t transport.Conn, r *sofh.Read
 		return reject(fixp.EstablishmentAlreadyEstablished, "")
 	}
 	s.state = StateEstablishing
+	s.establishing = make(chan struct{})
 	s.mu.Unlock()
 	unbind := func() {
 		s.mu.Lock()
+		s.endEstablishLocked()
 		if s.state == StateEstablishing {
 			s.state = StateUnbound
 		}
@@ -680,6 +707,7 @@ func (srv *Server) establish(ctx context.Context, t transport.Conn, r *sofh.Read
 		sctx.cancel()
 		if err != nil {
 			s.halt(fmt.Errorf("fixp/session: recording the establishment: %w", err))
+			unbind()
 			return reject(fixp.EstablishmentUnspecified, "session halted")
 		}
 	}

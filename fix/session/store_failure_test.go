@@ -569,6 +569,49 @@ func TestStoreTargetFailure(t *testing.T) {
 	}
 }
 
+// A manual rewind replaces the inbound sequence even for the delivery
+// already in FromApp, the order behind it and the queued Heartbeat mark.
+func TestStoreTargetRewind(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		st := &targetStore{Store: memstore.New()}
+		h := newBlockingApp(t)
+		s, rec, p := loggedOn(t, func(c *session.Config) {
+			h.recorder = c.Handler.(*recorder)
+			c.Handler, c.Store = h, st
+		})
+		p.send("D", 2, "11", "running")
+		h.waitEntered(t)
+		p.send("D", 3, "11", "queued")
+		p.send("0", 4)
+		waitFor(t, func() bool { return s.NextTargetSeqNum() == 5 })
+		rewind := func() {
+			t.Helper()
+			if err := s.SetNextTargetSeqNum(2); err != nil {
+				t.Fatal(err)
+			}
+		}
+		check := func(want uint64) {
+			t.Helper()
+			synctest.Wait()
+			if live, stored := s.NextTargetSeqNum(), st.persisted(); live != want || stored != want {
+				t.Fatalf("NextTarget live %d, stored %d, want %d", live, stored, want)
+			}
+		}
+		rewind()
+		h.unblock()
+		rec.wait(t, func() bool { return len(rec.apps) == 2 })
+		check(2)
+		p.send("D", 2, "11", "replacement")
+		check(3)
+
+		// Returning to the previous checkpoint must write it again.
+		rewind()
+		check(2)
+		p.send("D", 2, "11", "replacement-again")
+		check(3)
+	})
+}
+
 // SetNextTargetSeqNum told the store moved on halts the session, whatever
 // that is joined with; an outcome unknown alone, which the next
 // SetNextTarget settles, or another failure, only fails the call.
