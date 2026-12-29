@@ -358,11 +358,37 @@ func TestOfficialCase1S(t *testing.T) {
 		p.write(fromInitiator(6), "1", "112", "NEXT") // the Logon, 5, counted
 		p.expect("0", "112", "NEXT")
 	})
-	accept("d, HeartBtInt out of range", func(t *testing.T, s *session.Session, rec *recorder, p *peer) {
-		p.write(fromInitiator(1), "A", "98", "0", "108", "301") // MaxHeartBtInt is 300s by default
-		logout, _ := refusal(t, p)
-		gap(t, logout, "a Logout before disconnecting, which FIX Session Layer §4.3.5.2 requires")
+	// The second is 16s in nanoseconds, were it to overflow, and the last
+	// ones more than an int holds, or its most.
+	for _, hb := range []string{"301", "18446744090", "9223372036854775807", "9223372036854775808", "99999999999999999999999"} {
+		accept("d, HeartBtInt out of range, "+hb, func(t *testing.T, s *session.Session, rec *recorder, p *peer) {
+			p.write(fromInitiator(1), "A", "98", "0", "108", hb)
+			p.expect("5", "34", "1", "58", "Invalid HeartBtInt(108), expected value between 1 and 300 seconds")
+			ended(t, p)
+			refusedLogon(t, rec)
+			if s.NextSenderSeqNum() != 2 || s.NextTargetSeqNum() != 1 {
+				t.Errorf("next MsgSeqNums %d and %d, want 2 and 1", s.NextSenderSeqNum(), s.NextTargetSeqNum())
+			}
+		})
+	}
+	accept("d, HeartBtInt out of range and a field of another message", func(t *testing.T, s *session.Session, rec *recorder, p *peer) {
+		p.write(fromInitiator(1), "A", "98", "0", "108", "301", "55", "X")
+		ended(t, p) // invalid otherwise too: no Logout
 		refusedLogon(t, rec)
+	})
+	t.Run("d, HeartBtInt out of range, then within", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			_, rec, l := acceptorAt(t, strict)
+			p := dialPeer(t, l)
+			p.write(fromInitiator(1), "A", "98", "0", "108", "301")
+			p.expect("5", "34", "1")
+			ended(t, p)
+			p = dialPeer(t, l)
+			p.write(fromInitiator(2), "A", logon...)
+			p.expect("A", "34", "2")
+			p.expect("2", "34", "3", "7", "1", "16", "0") // the Logon refused is not counted
+			rec.wait(t, func() bool { return rec.logons == 1 })
+		})
 	})
 	t.Run("c, refused by the handler", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
@@ -496,11 +522,7 @@ func TestOfficialCase2(t *testing.T) {
 		}
 		text := string(o.expect("5").Get(58))
 		gap(o.t, strings.Contains(text, sent), "a Text telling why on the Logout, which the Reject before it has")
-		got := o.s.NextTargetSeqNum()
-		gap(o.t, got == 3, "the rejected message counted")
-		if got != 2 && got != 3 {
-			o.t.Errorf("NextTargetSeqNum = %d", got)
-		}
+		o.next(3)
 		o.loggedOut()
 		o.delivered()
 	})

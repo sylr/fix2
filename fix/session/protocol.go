@@ -119,7 +119,7 @@ func (c *conn) handleFrame(frame []byte) {
 	// checked first.
 	if bytes.Equal(m.MsgType(), msgLogon) {
 		s.mu.Lock()
-		ph, current := s.phase, s.c == c && !c.closed
+		ph, current := s.phase, s.c == c && !c.closed && !s.refusingLocked(c)
 		s.mu.Unlock()
 		if !current {
 			return
@@ -147,6 +147,12 @@ func (c *conn) handleFrame(frame []byte) {
 		return
 	}
 	c.lastRead = read
+	if s.refusingLocked(c) {
+		// The Logout that refuses its Logon is to go out first.
+		s.log.LogAttrs(context.Background(), slog.LevelInfo, "message after a Logon refused ignored", s.msgTypeAttr(m), s.seqAttr(m))
+		s.mu.Unlock()
+		return
+	}
 	if c.peerLoggedOut {
 		// Its last message: what follows is not handled, as what it held
 		// after it is not (see advanceLocked).
@@ -462,7 +468,7 @@ func (s *Session) onMessageLocked(c *conn, m *fix.Message, frame []byte, applVer
 			return in, false
 		}
 		s.onLogonLocked(c, m, in, now)
-		return in, s.c == c
+		return in, s.c == c && c.loggedOn // not one refused with a Logout
 	}
 
 	// A session message rejected, as an invalid one, does not reach
@@ -764,6 +770,14 @@ func (s *Session) origTimeOK(c *conn, m *fix.Message, inSequence bool) bool {
 	if !sentUnseen && st.Before(ot) {
 		s.rejectLocked(m, dictionary.ReasonSendingTimeAccuracyProblem, noTag, rejectText(dictionary.ReasonSendingTimeAccuracyProblem,
 			fmt.Sprintf("OrigSendingTime %s is after SendingTime %s", orig, m.Get(tagSendingTime))))
+		if inSequence {
+			// Counted, what is kept ahead of it left, as in checkHeaderLocked.
+			seq, _ := fix.ParseInt(m.Get(tagMsgSeqNum))
+			s.markLocked(uint64(seq))
+			s.st.NextTarget = uint64(seq) + 1
+			// Logging out already, the phase would not tell the drain.
+			s.drainStopped = s.draining
+		}
 		s.logoutLocked(c, "")
 		return false
 	}
@@ -885,7 +899,7 @@ func (s *Session) advanceLocked(c *conn, next uint64) {
 	if s.draining {
 		return
 	}
-	s.draining = true
+	s.draining, s.drainStopped = true, false
 	defer func() { s.draining = false }()
 	// The phase the messages kept are handled in: one that changes it
 	// started a Logout, after which nothing more is handled nor asked for,
@@ -893,7 +907,7 @@ func (s *Session) advanceLocked(c *conn, next uint64) {
 	// as those received then are.
 	phase := s.phase
 	pruned := s.st.NextTarget
-	for s.c == c && !c.closed && !c.closing && s.phase == phase {
+	for s.c == c && !c.closed && !c.closing && s.phase == phase && !s.drainStopped {
 		if s.recov.active {
 			switch {
 			case s.st.NextTarget > s.recov.target:
@@ -1428,6 +1442,10 @@ func (s *Session) logoutReqLocked(c *conn, r logoutReq) {
 		return
 	}
 	s.sendLogoutReqLocked(c, r)
+	if c.closed || s.c != c {
+		// It could not be stored: disconnected.
+		return
+	}
 	s.phase = phaseLogoutSent
 	c.logoutText = text
 	c.logoutDeadline = time.Now().Add(s.logoutTimeout())
@@ -1731,6 +1749,9 @@ func (s *Session) resetPastLocked(c *conn, next uint64) {
 		}
 		// Processes it, and those held after it in sequence.
 		s.advanceLocked(c, held)
+		if s.drainStopped {
+			return
+		}
 	}
 	if s.recov.active {
 		s.recov.chunkEnd = chunkEnd

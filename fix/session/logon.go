@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"maps"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -196,11 +197,17 @@ func (s *Session) onLogonLocked(c *conn, m *fix.Message, in Inbound, now time.Ti
 
 	// Errors before the session is logged on disconnect without a word, as
 	// FIX requires: a Logout would take a sequence number, and tell an
-	// unknown peer what is wrong.
+	// unknown peer what is wrong. FIX wants one for a HeartBtInt out of
+	// range, the Logon being valid otherwise.
 	hb, peerApplVerID, p := s.checkLogon(m, now)
 	if p != nil {
 		s.log.LogAttrs(context.Background(), slog.LevelWarn, "Logon refused", slog.String("reason", p.text))
-		s.disconnectLocked(c, &LogoutError{Text: "Logon refused: " + p.text})
+		refused := &LogoutError{Text: "Logon refused: " + p.text}
+		if p.logout != "" {
+			s.refuseLogonLocked(c, logoutReq{text: p.logout}, refused)
+			return
+		}
+		s.disconnectLocked(c, refused)
 		return
 	}
 	if s.initiator {
@@ -265,16 +272,16 @@ func (s *Session) onLogonLocked(c *conn, m *fix.Message, in Inbound, now time.Ti
 				slog.String("value", withhold(m, tagNextExpectedMsgSeqNum, quoteValue(m.Get(tagNextExpectedMsgSeqNum)), "withheld")))
 		}
 		if peerNext > nextBefore {
-			s.sendLogoutReqLocked(c, logoutReq{text: withhold(m, tagNextExpectedMsgSeqNum,
+			s.refuseLogonLocked(c, logoutReq{text: withhold(m, tagNextExpectedMsgSeqNum,
 				fmt.Sprintf("Tag 789 (NextExpectedMsgSeqNum) is higher than expected. Expected %d, Received %d", nextBefore, peerNext),
-				"Tag 789 (NextExpectedMsgSeqNum) is higher than expected"), status: statusNextTooHigh})
-			s.closeAfterFlushLocked(c, &LogoutError{Text: "counterparty expects messages we never sent"})
+				"Tag 789 (NextExpectedMsgSeqNum) is higher than expected"), status: statusNextTooHigh},
+				&LogoutError{Text: "counterparty expects messages we never sent"})
 			return
 		}
 	}
 	if in.Seq < s.st.NextTarget {
-		s.sendLogoutReqLocked(c, logoutReq{text: s.seqTooLowText(m, s.st.NextTarget, in.Seq), status: statusSeqTooLow})
-		s.closeAfterFlushLocked(c, &LogoutError{Text: "Logon MsgSeqNum too low"})
+		s.refuseLogonLocked(c, logoutReq{text: s.seqTooLowText(m, s.st.NextTarget, in.Seq), status: statusSeqTooLow},
+			&LogoutError{Text: "Logon MsgSeqNum too low"})
 		return
 	}
 	// 789, what the counterparty expects next, prevails over its 369. Both
@@ -335,19 +342,37 @@ func (s *Session) onLogonLocked(c *conn, m *fix.Message, in Inbound, now time.Ti
 	}
 }
 
+// refuseLogonLocked refuses the Logon being handled with Logout r, and
+// disconnects for reason once it is written. The Logon is not processed:
+// LastMsgSeqNumProcessed does not say it is.
+func (s *Session) refuseLogonLocked(c *conn, r logoutReq, reason error) {
+	s.replyTo = 0
+	s.sendLogoutReqLocked(c, r)
+	s.closeAfterFlushLocked(c, reason)
+}
+
+// refusingLocked tells whether c, not logged on, closes once the Logout that
+// refuses the counterparty's Logon is written: what c receives is ignored.
+func (s *Session) refusingLocked(c *conn) bool {
+	return c.closing && !c.loggedOn
+}
+
 // logonProblem is what makes a Logon invalid: the reason and tag of the
-// Reject an established session sends for it, and a text.
+// Reject an established session sends for it, and a text; logout, if not
+// empty, is the Text of the Logout that refuses a first Logon for it.
 type logonProblem struct {
 	reason dictionary.RejectReason
 	tag    int
 	text   string
+	logout string
 }
 
 // checkLogon checks the fields of Logon m the session relies on: CompIDs,
 // SendingTime, EncryptMethod, HeartBtInt, for FIXT DefaultApplVerID,
 // NextExpectedMsgSeqNum if the session honours it, and a MsgSeqNum of 1 with
 // ResetSeqNumFlag; then the rest of m against the session dictionary (see
-// validateAdmin), after the checks whose texts say more.
+// validateAdmin), after the checks whose texts say more, and the range of
+// HeartBtInt an acceptor accepts.
 // FIX requires EncryptMethod of every Logon: an acceptor requires it of the
 // counterparty's, as an initiator does of the Logon answer unless
 // TolerateLogonWithoutEncryptMethod, as some venues leave it out (Binance's
@@ -357,8 +382,8 @@ type logonProblem struct {
 // DefaultApplVerID, which may have no dictionary with
 // TolerateUnsupportedDefaultApplVerID, or the problem, its text withheld if
 // it may show a credential: it is logged.
-func (s *Session) checkLogon(m *fix.Message, now time.Time) (int, string, *logonProblem) {
-	problem := func(reason dictionary.RejectReason, tag int, format string, args ...any) (int, string, *logonProblem) {
+func (s *Session) checkLogon(m *fix.Message, now time.Time) (int64, string, *logonProblem) {
+	problem := func(reason dictionary.RejectReason, tag int, format string, args ...any) (int64, string, *logonProblem) {
 		return 0, "", newLogonProblem(m, reason, tag, rejectText(reason, fmt.Sprintf(format, args...)))
 	}
 	if reason, tag, text := s.compIDOrTimeProblem(m, now); text != "" {
@@ -375,7 +400,14 @@ func (s *Session) checkLogon(m *fix.Message, now time.Time) (int, string, *logon
 		return problem(dictionary.ReasonValueIsIncorrect, tagEncryptMethod, "EncryptMethod (98) %s not supported, only %s%s", quoteValue(v), method, none)
 	}
 	v := m.Get(tagHeartBtInt)
-	hb, err := fix.ParseInt(v)
+	n, err := fix.ParseInt(v)
+	hb := int64(n)
+	if err != nil && !s.initiator && len(v) > 0 && len(bytes.Trim(v, "0123456789")) == 0 {
+		// A number an int does not hold: its range is checked last, more
+		// than an int64 holds being beyond any.
+		hb, _ = strconv.ParseInt(string(v), 10, 64)
+		err = nil
+	}
 	switch {
 	case v == nil:
 		return problem(dictionary.ReasonRequiredTagMissing, tagHeartBtInt, "%s", fieldDesc(nil, tagHeartBtInt))
@@ -383,8 +415,6 @@ func (s *Session) checkLogon(m *fix.Message, now time.Time) (int, string, *logon
 		return problem(dictionary.ReasonIncorrectDataFormat, tagHeartBtInt, "HeartBtInt (108) %s is not a number of seconds", quoteValue(v))
 	case hb < 0:
 		return problem(dictionary.ReasonValueIsIncorrect, tagHeartBtInt, "HeartBtInt (108) %s is not a number of seconds", quoteValue(v))
-	case !s.initiator && hb != 0 && (time.Duration(hb)*time.Second < s.cfg.MinHeartBtInt || time.Duration(hb)*time.Second > s.cfg.MaxHeartBtInt):
-		return problem(dictionary.ReasonValueIsIncorrect, tagHeartBtInt, "HeartBtInt (108) %ds outside the accepted %s to %s", hb, s.cfg.MinHeartBtInt, s.cfg.MaxHeartBtInt)
 	}
 	var peerApplVerID string
 	if s.prof.fixt {
@@ -411,6 +441,17 @@ func (s *Session) checkLogon(m *fix.Message, now time.Time) (int, string, *logon
 	}
 	if verr := s.validateAdmin(m); verr != nil {
 		return 0, "", newLogonProblem(m, verr.Reason, verr.Tag, rejectText(verr.Reason, verr.Msg))
+	}
+	// Last: refused with a Logout, the Logon is valid otherwise. Compared in
+	// seconds, a Duration of hb could overflow.
+	lo, hi := int64(s.cfg.MinHeartBtInt/time.Second), int64(s.cfg.MaxHeartBtInt/time.Second)
+	if !s.initiator && hb != 0 && (hb < lo || hb > hi) {
+		_, _, p := problem(dictionary.ReasonValueIsIncorrect, tagHeartBtInt, "HeartBtInt (108) %s, in seconds, outside the accepted %s to %s", quoteValue(m.Get(tagHeartBtInt)), s.cfg.MinHeartBtInt, s.cfg.MaxHeartBtInt)
+		p.logout = fmt.Sprintf("Invalid HeartBtInt(108), expected value between %d and %d seconds", lo, hi)
+		if lo == hi {
+			p.logout = fmt.Sprintf("Invalid HeartBtInt(108), expected value %d seconds", lo)
+		}
+		return 0, "", p
 	}
 	return hb, peerApplVerID, nil
 }
@@ -448,7 +489,7 @@ func resetSeqNumProblem(m *fix.Message) *logonProblem {
 // newLogonProblem returns the problem of Logon m about its field tag, its
 // text withheld if it may show a credential.
 func newLogonProblem(m *fix.Message, reason dictionary.RejectReason, tag int, text string) *logonProblem {
-	return &logonProblem{reason, tag, withhold(m, tag, text, rejectText(reason, "value withheld"))}
+	return &logonProblem{reason: reason, tag: tag, text: withhold(m, tag, text, rejectText(reason, "value withheld"))}
 }
 
 // activeResetLocked handles a Logon with ResetSeqNumFlag on a logged on

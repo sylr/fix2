@@ -304,6 +304,11 @@ func (c *conn) lost(err error) {
 	if c.closed {
 		return
 	}
+	if s.refusingLocked(c) && (errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF)) {
+		// It may have closed its side only: the writer disconnects once the
+		// Logout refusing its Logon is written, or cannot be.
+		return
+	}
 	if errors.Is(err, io.EOF) {
 		err = errors.New("connection closed by the counterparty")
 	}
@@ -613,7 +618,8 @@ func (s *Session) onTimer(c *conn) {
 	}
 	switch s.phase {
 	case phaseAwaitingLogon, phaseLogonSent:
-		if !now.Before(c.logonDeadline) {
+		// Closing, the Logout that refuses a Logon is being written.
+		if !c.closing && !now.Before(c.logonDeadline) {
 			s.disconnectLocked(c, &LogoutError{Text: "no Logon received within " + s.cfg.LogonTimeout.String()})
 			return
 		}
@@ -684,7 +690,9 @@ func (s *Session) armLocked(c *conn) {
 	}
 	switch s.phase {
 	case phaseAwaitingLogon, phaseLogonSent:
-		at(c.logonDeadline)
+		if !c.closing {
+			at(c.logonDeadline)
+		}
 	case phaseLogoutSent:
 		if !c.closing {
 			at(c.logoutDeadline)

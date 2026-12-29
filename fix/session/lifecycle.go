@@ -90,7 +90,10 @@ func (s *Session) logout(ctx context.Context, r logoutReq) error {
 		s.logoutReqLocked(c, r)
 	case phaseLogoutSent:
 	default:
-		s.disconnectLocked(c, &LogoutError{Text: r.text})
+		// Refusing a Logon, it disconnects once the Logout is written.
+		if !s.refusingLocked(c) {
+			s.disconnectLocked(c, &LogoutError{Text: r.text})
+		}
 	}
 	s.mu.Unlock()
 	select {

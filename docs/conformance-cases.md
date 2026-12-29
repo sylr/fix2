@@ -30,7 +30,7 @@ is none. QuickFIX's scripts (`TestConformance`) are left out: they run with
 | 1S a | valid Logon; MsgSeqNum too high | covered | `TestEncrypter_Negotiation` (valid only) |
 | 1S b | second connection | covered | `TestDynamicSessionRace` |
 | 1S c | unknown CompIDs, Logon refused by the handler | covered | `TestDynamicSessionRefused` |
-| 1S d | invalid Logon | choice: no Logout, SL §4.3.1; **HeartBtInt out of range, gap: no Logout**, which SL §4.3.5.2 requires | `TestFirstLogonValidated`, `TestLogonWithoutEncryptMethod` |
+| 1S d | invalid Logon | choice: no Logout, SL §4.3.1; HeartBtInt out of range, covered: with a Logout, SL §4.3.5.2 | `TestFirstLogonValidated`, `TestLogonWithoutEncryptMethod` |
 | 1S | first message not a Logon | covered | none found |
 
 ## Standard header and trailer
@@ -42,7 +42,7 @@ is none. QuickFIX's scripts (`TestConformance`) are left out: they run with
 | 2 c | MsgSeqNum too low | covered | `TestLogoutSessionStatus` |
 | 2 d | garbled | covered | `TestLogRedaction` |
 | 2 e | PossDup, received or not | covered; too low but never received, gap: ignored | `TestResetPastHeld_NoDuplicates` (received) |
-| 2 f | OrigSendingTime after SendingTime | **gap: rejected, not counted**; no Text on the Logout, gap | `TestHeldArrival_LogoutStopsHeld` (requires that it is not counted) |
+| 2 f | OrigSendingTime after SendingTime | covered but for the Logout's Text: gap | `TestHeldArrival_LogoutStopsHeld` |
 | 2 g | OrigSendingTime missing | covered | `TestPossDupInSequenceWithoutOrigSendingTime` |
 | 2 i | wrong BeginString | covered | `TestMalformedTagBeginString` |
 | 2 k | wrong CompIDs | covered but for the Logout's Text: gap | `TestHeaderProblemCountsTheMessage` |

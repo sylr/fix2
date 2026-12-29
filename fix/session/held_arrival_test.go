@@ -84,18 +84,14 @@ func TestHeldArrival_GapFill(t *testing.T) {
 
 // A message held ahead of a gap whose header, checked in sequence only, is
 // wrong logs out when its turn comes: those held before it are processed,
-// those after it neither processed nor counted, to be asked for again once
-// logged on. Its OrigSendingTime, after its SendingTime, was wrong when it
+// it is rejected and counted, and those after it are neither processed nor
+// counted, to be asked for again once logged on. Its OrigSendingTime, after its SendingTime, was wrong when it
 // was received.
 func TestHeldArrival_LogoutStopsHeld(t *testing.T) {
 	for _, tc := range []struct {
 		name string
 		fill func(p *peer)
 	}{
-		// The outcome only: rejected, the message is not counted, and the
-		// messages held after it would wait for it whatever the phase.
-		// TestHeldArrival_HeldLogoutStopsHeld and TestHeldLogoutStopsDrain
-		// check that a Logout stops advanceLocked.
 		{"missing message", func(p *peer) {
 			p.write(from(session.FIX44, 2), "0", "43", "Y", "122", origSendingTime())
 		}},
@@ -127,8 +123,8 @@ func TestHeldArrival_LogoutStopsHeld(t *testing.T) {
 				if len(apps) != 1 || apps[0] != "BEFORE" {
 					t.Errorf("delivered %q, want only BEFORE", apps)
 				}
-				if n := s.NextTargetSeqNum(); n != 4 {
-					t.Errorf("NextTargetSeqNum = %d, want 4", n)
+				if n := s.NextTargetSeqNum(); n != 5 {
+					t.Errorf("NextTargetSeqNum = %d, want 5", n)
 				}
 			})
 		})

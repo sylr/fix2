@@ -185,6 +185,9 @@ type Session struct {
 	gapFilling bool
 	// draining is set while advanceLocked handles messages kept ahead.
 	draining bool
+	// drainStopped tells that a message kept ahead, handled by the last
+	// advanceLocked, stopped it: those after it are left.
+	drainStopped bool
 	// heldScanned counts the messages kept ahead of a gap a
 	// SequenceReset-Reset looked at, for tests.
 	heldScanned uint64

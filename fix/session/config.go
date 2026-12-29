@@ -218,7 +218,8 @@ type Config struct {
 	// MinHeartBtInt and MaxHeartBtInt.
 	HeartBtInt time.Duration
 	// MinHeartBtInt and MaxHeartBtInt bound the heartbeat interval an
-	// acceptor accepts, 1s and 300s if 0.
+	// acceptor accepts, 1s and 300s if 0: it refuses a Logon asking for
+	// another, but 0, with a Logout telling them.
 	MinHeartBtInt, MaxHeartBtInt time.Duration
 	// Schedule tells when the session runs: it logs on only within its
 	// windows, logs out when one ends, and starts each afresh, at sequence
@@ -531,8 +532,8 @@ func (c *Config) Validate() error {
 			add(d.field, "must be whole seconds >= 0, got %v", d.v)
 		}
 	}
-	if c.MinHeartBtInt > 0 && c.MaxHeartBtInt > 0 && c.MinHeartBtInt > c.MaxHeartBtInt {
-		add("MinHeartBtInt", "%v is above MaxHeartBtInt %v", c.MinHeartBtInt, c.MaxHeartBtInt)
+	if d := c.withDefaults(); d.MinHeartBtInt > d.MaxHeartBtInt && d.MaxHeartBtInt > 0 {
+		add("MinHeartBtInt", "%v is above MaxHeartBtInt %v", d.MinHeartBtInt, d.MaxHeartBtInt)
 	}
 	for _, d := range []struct {
 		field string
