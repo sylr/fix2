@@ -1,0 +1,94 @@
+package session
+
+import (
+	"context"
+	"sync/atomic"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	"github.com/sylr/fix2/fixp"
+	"github.com/sylr/fix2/fixp/internal/codec"
+	"github.com/sylr/fix2/fixp/store"
+	"github.com/sylr/fix2/fixp/store/memstore"
+	"github.com/sylr/fix2/transport/mem"
+)
+
+type audit10Gate struct {
+	store.Store
+	synced, release chan struct{}
+	first           atomic.Bool
+}
+
+type audit10Handle struct {
+	store.Session
+	gate *audit10Gate
+}
+
+func (g *audit10Gate) Create(ctx context.Context, m store.Meta) (store.Session, error) {
+	ss, err := g.Store.Create(ctx, m)
+	if err != nil {
+		return nil, err
+	}
+	return &audit10Handle{ss, g}, nil
+}
+
+// Hold the return of the first establishment's successful Sync.
+// Concurrent operations, including retirement's Sync, can proceed.
+func (h *audit10Handle) Sync(ctx context.Context) error {
+	err := h.Session.Sync(ctx)
+	if err == nil && h.gate.first.CompareAndSwap(false, true) {
+		close(h.gate.synced)
+		select {
+		case <-h.gate.release:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	return err
+}
+
+func TestAudit10EstablishAfterRetire(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		st := &audit10Gate{Store: memstore.New(), synced: make(chan struct{}), release: make(chan struct{})}
+		l, h := mem.Listen("server"), newRecorder()
+		srv, stop, done := newServer(t, l, st, h, fixp.Unsequenced, nil)
+		defer func() { stop(); <-done }()
+		r := dialRaw(t, l)
+		r.negotiate(fixp.Unsequenced, "user:alice")
+		r.send(&codec.Establish{SessionId: r.id, Timestamp: nanos(time.Now()), KeepaliveInterval: 1000, Credentials: []byte("user:alice")})
+		<-st.synced
+		retired := make(chan error, 1)
+		go func() { retired <- srv.Retire(bg, r.id) }()
+		synctest.Wait()
+		select {
+		case err := <-retired:
+			if err != nil {
+				close(st.release)
+				t.Logf("retirement refused: %v", err)
+				return
+			}
+			h.expect(t, "finalized")
+			ss, err := st.Open(bg, r.id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer ss.Close()
+			if !ss.State().Retired || srv.Session(r.id) != nil {
+				t.Fatal("retirement incomplete")
+			}
+			close(st.release)
+			r.c.SetReadDeadline(time.Now().Add(time.Second))
+			_, msg, err := r.r.Next()
+			if err == nil {
+				var ack codec.EstablishmentAck
+				if _, err := ack.Decode(msg); err == nil && fixp.SessionID(ack.SessionId) == r.id {
+					t.Error("peer received EstablishmentAck after Retire returned nil, store retired and OnFinalized ran")
+				}
+			}
+		default:
+			close(st.release)
+			t.Logf("retirement waited for establishment: %v", <-retired)
+		}
+	})
+}

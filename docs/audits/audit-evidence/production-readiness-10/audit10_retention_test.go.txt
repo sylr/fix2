@@ -1,0 +1,82 @@
+package session
+
+import (
+	"context"
+	"fmt"
+	"reflect"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	"github.com/sylr/fix2/fixp"
+	"github.com/sylr/fix2/fixp/store"
+	"github.com/sylr/fix2/fixp/store/memstore"
+	"github.com/sylr/fix2/transport/mem"
+)
+
+// Resume two real endpoints. The server previously sent 1..3 and
+// evicted only 1. The client starts at 0 and agrees to skip losses.
+func TestAudit10RetentionBoundary(t *testing.T) {
+	for _, batch := range []int{1, 0} {
+		t.Run(fmt.Sprintf("batch=%d", batch), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				id := fixp.NewSessionID()
+				sender, receiver := memstore.New(), memstore.New()
+				meta := store.Meta{ID: id, Role: store.Server, Owner: "alice", ClientFlow: fixp.Unsequenced, ServerFlow: fixp.Recoverable, NegotiatedAt: time.Now()}
+				check := func(err error) {
+					t.Helper()
+					if err != nil {
+						t.Fatal(err)
+					}
+				}
+				tx, err := sender.Create(bg, meta)
+				check(err)
+				meta.Role, meta.Owner = store.Client, ""
+				rx, err := receiver.Create(bg, meta)
+				check(err)
+				for _, ss := range []store.Session{tx, rx} {
+					check(ss.SetEstablished(bg, time.Now()))
+				}
+				for seq := uint64(1); seq <= 3; seq++ {
+					msg, err := (appMsg{1, fmt.Sprint(seq)}).AppendTo(nil)
+					check(err)
+					check(tx.Append(bg, seq, msg))
+				}
+				check(tx.Evict(bg, 2))
+				check(tx.Sync(bg))
+				check(rx.Sync(bg))
+				check(tx.Close())
+				check(rx.Close())
+				l := mem.Listen("server")
+				_, stop, done := newServer(t, l, sender, newRecorder(), fixp.Recoverable, nil)
+				defer func() { stop(); <-done }()
+				var got []string
+				h := newRecorder()
+				h.onLost = func(from, count uint64) error { got = append(got, fmt.Sprintf("lost(%d,%d)", from, count)); return nil }
+				h.onMessage = func(_ context.Context, _ *Session, b []byte, in Inbound) error {
+					got = append(got, fmt.Sprintf("msg(%d,%s)", in.Seq, b[8:]))
+					return nil
+				}
+				c := newClient(t, l, receiver, h, fixp.Unsequenced, func(cc *ClientConfig) { cc.RetransmitBatch = batch })
+				cancel, ended := runClient(c)
+				defer func() { cancel(); <-ended }()
+				h.expect(t, "established")
+				synctest.Wait()
+				states, err := receiver.Sessions(bg)
+				check(err)
+				if len(states) != 1 || states[0].Inbound != 3 {
+					t.Fatalf("recovery incomplete: %+v", states)
+				}
+				kept, err := sender.Open(bg, id)
+				check(err)
+				defer kept.Close()
+				var have []uint64
+				check(kept.Range(bg, 2, 3, func(n uint64, _ []byte) error { have = append(have, n); return nil }))
+				t.Logf("sender retains %v, client Inbound=3, callbacks %v", have, got)
+				if !reflect.DeepEqual(got, []string{"lost(1,1)", "msg(2,2)", "msg(3,3)"}) {
+					t.Error("expected loss only of 1 and delivery of 2 and 3")
+				}
+			})
+		})
+	}
+}

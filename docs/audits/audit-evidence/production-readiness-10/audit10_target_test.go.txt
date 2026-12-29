@@ -1,0 +1,71 @@
+package session_test
+
+import (
+	"context"
+	"testing"
+	"testing/synctest"
+
+	"github.com/sylr/fix2/fix"
+	"github.com/sylr/fix2/fix/session"
+	"github.com/sylr/fix2/fix/session/store/memstore"
+)
+
+type audit10Handler struct {
+	*recorder
+	entered, release chan struct{}
+}
+
+func (h *audit10Handler) FromApp(ctx context.Context, s *session.Session, m *fix.Message, in session.Inbound) error {
+	if string(m.Get(11)) == "pending" {
+		close(h.entered)
+		<-h.release
+	}
+	return h.recorder.FromApp(ctx, s, m, in)
+}
+
+// A completed SetNextTargetSeqNum supersedes the previous checkpoint.
+// Check the actual store after delivery is idle, with no later traffic.
+func TestAudit10TargetRewind(t *testing.T) {
+	for _, tc := range []string{"idle", "pending", "caught-up"} {
+		t.Run(tc, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				st := &targetStore{Store: memstore.New()}
+				h := &audit10Handler{entered: make(chan struct{}), release: make(chan struct{})}
+				s, rec, p := loggedOn(t, func(c *session.Config) {
+					c.Store = st
+					h.recorder = c.Handler.(*recorder)
+					c.Handler = h
+				})
+				p.send("D", 2, "11", "old")
+				rec.wait(t, func() bool { return len(rec.apps) == 1 })
+				synctest.Wait()
+				if got := st.persisted(); got != 3 {
+					t.Fatalf("initial store=%d", got)
+				}
+				if tc == "pending" {
+					p.send("D", 3, "11", "pending")
+					<-h.entered
+				}
+				err := s.SetNextTargetSeqNum(2)
+				close(h.release)
+				if err != nil {
+					t.Fatal(err)
+				}
+				want := uint64(2)
+				if tc == "caught-up" {
+					p.send("D", 2, "11", "replacement")
+					want = 3
+				}
+				if tc != "idle" {
+					rec.wait(t, func() bool { return len(rec.apps) == 2 })
+				}
+				synctest.Wait()
+				live, stored := s.NextTargetSeqNum(), st.persisted()
+				t.Logf("NextTarget live=%d stored=%d want=%d", live, stored, want)
+				if live != want || stored != want {
+					t.Error("wrong restart position after rewind")
+				}
+			})
+		})
+	}
+}

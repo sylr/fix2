@@ -1,0 +1,23 @@
+package main
+
+import (
+	"golang.org/x/mod/module"
+	"golang.org/x/mod/zip"
+	"os"
+)
+
+func check(err error) {
+	if err != nil {
+		panic(err)
+	}
+}
+
+func main() {
+	// A local label for the archive only.
+	v := module.Version{Path: "github.com/sylr/fix2", Version: "v0.0.0-review10"}
+	f, err := os.Create("root.zip")
+	check(err)
+	check(zip.CreateFromDir(f, v, os.Args[1]))
+	check(f.Close())
+	check(zip.Unzip("unpacked", v, "root.zip"))
+}

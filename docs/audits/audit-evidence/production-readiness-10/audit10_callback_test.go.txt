@@ -1,0 +1,53 @@
+package session
+
+import (
+	"context"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	"github.com/sylr/fix2/fixp"
+	"github.com/sylr/fix2/fixp/internal/codec"
+)
+
+// Model a synchronous retirement from OnMessage. Run Retire in a
+// separate goroutine only to let the callback escape a circular wait.
+func TestAudit10RetireFromMessage(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ready := make(chan *Server, 1)
+		result := make(chan error, 1)
+		rs := newRawSession(t, fixp.Unsequenced, fixp.Unsequenced, codec.Optional[uint64]{}, func(c *ServerConfig) {
+			c.WriteTimeout = 100 * time.Millisecond
+			c.StoreTimeout = 100 * time.Millisecond
+			c.Handler.(*recorder).onMessage = func(ctx context.Context, s *Session, _ []byte, _ Inbound) error {
+				srv := <-ready
+				returned := make(chan error, 1)
+				go func() { returned <- srv.Retire(ctx, s.ID()) }()
+				select {
+				case err := <-returned:
+					result <- err
+				case <-time.After(5 * time.Second):
+					ss, err := c.Store.Open(bg, s.ID())
+					if err != nil {
+						t.Error(err)
+					} else {
+						t.Errorf("Retire pending after 5s in OnMessage, registered=%t retired=%t", srv.Session(s.ID()) != nil, ss.State().Retired)
+						ss.Close()
+					}
+					go func() { result <- <-returned }()
+				}
+				return nil
+			}
+		})
+		ready <- rs.srv
+		rs.r.send(appMsg{1, "stop"})
+		rs.h.expect(t, "message")
+		err := <-result
+		if err == nil {
+			rs.h.expect(t, "unbound")
+			rs.h.expect(t, "finalized")
+		} else {
+			t.Logf("Retire refused: %v", err)
+		}
+	})
+}

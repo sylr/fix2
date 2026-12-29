@@ -1,0 +1,26 @@
+package fix
+
+import "testing"
+
+// Prepopulate every builder outside the measurement. AllocsPerRun invokes
+// the function once to warm up, so give that call its own builder too.
+func TestAudit10FirstAppend(t *testing.T) {
+	const runs = 100
+	builders := make([]*Builder, runs+1)
+	for i := range builders {
+		builders[i] = NewBuilder("FIX.4.4", "D").SetString(49, "SENDER").SetString(56, "TARGET").SetInt(34, 12345).
+			SetString(52, "20231015-10:00:00.000").SetString(11, "order-12345").SetString(55, "AAPL").
+			SetString(54, "1").SetInt(38, 100).SetString(40, "2").SetFloat(44, 150.5)
+		builders[i].SetSections([]int{49, 56, 34, 52}, nil, nil)
+	}
+	buf := make([]byte, 0, 512)
+	measure := func() float64 {
+		i := 0
+		return testing.AllocsPerRun(runs, func() { buf = builders[i].AppendTo(buf[:0]); i++ })
+	}
+	cold, warm := measure(), measure()
+	t.Logf("first=%g reused=%g allocs/call, wire=%d bytes", cold, warm, len(buf))
+	if len(buf)+9 > 512 || cold != 0 || warm != 0 {
+		t.Error("expected allocation-free AppendTo with sufficient room and no groups")
+	}
+}
