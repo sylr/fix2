@@ -223,6 +223,9 @@ func TestReceipt_SkippedAcrossReset(t *testing.T) {
 		p.expect("D")
 		p.send("2", 0, "7", "2", "16", "0")
 		p.expect("4", "34", "2", "36", "3")
+		// The replay over: Wait during it would owe a TestRequest, sent at its
+		// end.
+		synctest.Wait()
 		if err := r.Wait(ctx, session.Acknowledged); !errors.Is(err, session.ErrSkipped) {
 			t.Fatalf("Wait = %v, want ErrSkipped", err)
 		}
