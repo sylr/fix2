@@ -487,10 +487,15 @@ func (t *receipts) evict() {
 
 // probeLocked queues a TestRequest probing for acknowledgements, unless one
 // is queued or unanswered, or the last was queued less than
-// AckProbeMinInterval ago, in which case the timer sends it when due.
+// AckProbeMinInterval ago, in which case the timer sends it when due. During a
+// replay, it is left for its end (see runReplay).
 func (s *Session) probeLocked(c *conn) {
 	t := &s.receipts
-	if t.pending != "" || len(t.probes) > 0 || c.replaying() || s.resetting || c.closed || c.closing {
+	if t.pending != "" || len(t.probes) > 0 || s.resetting || c.closed || c.closing {
+		return
+	}
+	if c.replaying() {
+		c.probeOwed = true
 		return
 	}
 	if min := s.cfg.AckProbeMinInterval; min > 0 && time.Since(t.lastAt) < min {

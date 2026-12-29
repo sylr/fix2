@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"math"
 	"time"
 
 	"github.com/sylr/fix2/fix"
@@ -112,14 +113,13 @@ func (r *retention) deliveredLocked(begin, end uint64) {
 }
 
 // unsentLocked records that c stopped tracking its application messages not
-// yet written, from lo up to the last message sequenced at most: it ended, or
-// dropped them.
+// yet written: it ended, or dropped them.
 func (s *Session) unsentLocked(c *conn) {
 	if s.cfg.Retention.Interval <= 0 {
 		return
 	}
-	if lo := c.unwrittenLocked(); lo != 0 {
-		s.ret.holdLocked(lo, s.st.NextSender-1)
+	if lo, hi := c.unwrittenLocked(); lo != 0 {
+		s.unservedLocked(c, lo, min(hi, s.st.NextSender-1))
 	}
 }
 
@@ -219,7 +219,7 @@ func (s *Session) evictBeforeLocked(now time.Time) uint64 {
 		before = min(before, s.ret.unsentLo)
 	}
 	if c := s.c; c != nil {
-		if lo := c.unwrittenLocked(); lo != 0 {
+		if lo, _ := c.unwrittenLocked(); lo != 0 {
 			before = min(before, lo)
 		}
 	}
@@ -258,30 +258,33 @@ func (s *Session) agedLocked(now time.Time) uint64 {
 	return aged
 }
 
-// unwrittenLocked returns the lowest MsgSeqNum of the application messages c
-// has not completely written yet, 0 if none: those queued, being written, or
-// asked for by a ResendRequest not yet completely served, which a replay took
-// out of the queue. Session-level messages do not count: a replay gap-fills
+// unwrittenLocked returns the lowest and highest MsgSeqNum of the application
+// messages c has not completely written yet, 0 if none: those queued, being
+// written, or asked for by a ResendRequest not yet completely served, which a
+// replay took out of the queue. Session-level messages do not count: a replay gap-fills
 // them.
-func (c *conn) unwrittenLocked() uint64 {
-	lo := c.writing
-	low := func(seq uint64) {
+func (c *conn) unwrittenLocked() (lo, hi uint64) {
+	if lo = c.writing; lo != 0 {
+		hi = math.MaxUint64 // of a batch whose end is not known
+	}
+	add := func(seq, end uint64) {
+		hi = max(hi, end)
 		if lo == 0 || seq < lo {
 			lo = seq
 		}
 	}
 	if c.replay != nil {
-		low(c.replay.begin)
+		add(c.replay.begin, max(c.replay.end, c.replay.asked))
 	}
 	for _, q := range c.replayQueue {
-		low(q.begin)
+		add(q.begin, q.end)
 	}
 	for _, frames := range [][]pendingFrame{c.frames, c.heldFrames} {
 		for _, f := range frames {
 			if !f.admin && !f.gapFill {
-				low(f.seq)
+				add(f.seq, f.seq)
 			}
 		}
 	}
-	return lo
+	return lo, hi
 }

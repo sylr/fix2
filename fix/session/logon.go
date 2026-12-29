@@ -466,6 +466,7 @@ func (s *Session) activeResetLocked(c *conn, m *fix.Message, in Inbound) {
 	c.replay, c.replayQueue = nil, nil
 	c.pending, c.frames = reusable(c.pending, s.cfg.MaxPendingBytes), c.frames[:0]
 	c.held, c.heldFrames = reusable(c.held, s.cfg.MaxPendingBytes), c.heldFrames[:0]
+	c.logoutSeq, c.lastApp = 0, 0
 	c.signalRoomLocked()
 	s.recov = recovery{}
 	s.clearStashLocked()
@@ -502,6 +503,7 @@ func (s *Session) fenceReset(c *conn) {
 	// old generation too.
 	c.pending, c.frames = reusable(c.pending, s.cfg.MaxPendingBytes), c.frames[:0]
 	c.held, c.heldFrames = reusable(c.held, s.cfg.MaxPendingBytes), c.heldFrames[:0]
+	c.logoutSeq, c.lastApp = 0, 0
 	if err := s.resetStoreLocked("Logon with ResetSeqNumFlag on an established connection"); err != nil {
 		// Disconnected: not answered.
 		return

@@ -82,10 +82,13 @@ type conn struct {
 	logoutDeadline      time.Time
 	closeDeadline       time.Time // closing, when a replay holding back our Logout is cut short
 	logoutText          string    // the Text of our Logout, why we logged out
+	logoutSeq           uint64    // the MsgSeqNum of our Logout, once queued; 0 before
 	peerLoggedOut       bool      // the counterparty's Logout handled: what it sends after is not
 	timer               *time.Timer
 	testReqs            uint64 // TestRequests sent, for their IDs
 	probeWanted         bool   // an acknowledgement probe waits for AckProbeMinInterval
+	probeOwed           bool   // one waits for the replays to end
+	lastApp             uint64 // the MsgSeqNum of the last application message queued, 0 if none
 
 	acceptDone  <-chan struct{} // closed when the acceptor stops admitting Logons
 	logonExtra  []byte          // fields the handler added to our Logons
@@ -627,7 +630,9 @@ func (s *Session) onTimer(c *conn) {
 		s.stalled = true
 		s.log.LogAttrs(context.Background(), slog.LevelError, "handler stalled: FromApp has not returned while the delivery queue is full",
 			slog.Duration("for", now.Sub(c.readBlocked)))
-		s.sendLogoutLocked(c, "application not processing messages")
+		if c.logoutSeq == 0 {
+			s.sendLogoutLocked(c, "application not processing messages")
+		}
 		s.closeAfterFlushLocked(c, &LogoutError{Text: "handler stalled"})
 		return
 	}

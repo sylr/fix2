@@ -15,7 +15,10 @@ import (
 // replayJob is a range of our messages to resend.
 type replayJob struct {
 	begin, end uint64
-	running    bool
+	// asked is the end asked for, if beyond end: the messages from our Logout
+	// on, held back, go out behind the replay instead.
+	asked   uint64
+	running bool
 }
 
 // coveredRun is a run of messages beyond retention a GapFill covers, the
@@ -47,7 +50,7 @@ func (s *Session) startReplayLocked(c *conn, begin, end uint64, keepPending bool
 		// again.
 		s.log.LogAttrs(context.Background(), slog.LevelInfo, "not resent after our Logout",
 			slog.Uint64("begin", begin), slog.Uint64("end", end))
-		s.ret.holdLocked(begin, end)
+		s.unservedLocked(c, begin, end)
 		return
 	}
 	if c.replay != nil {
@@ -63,7 +66,7 @@ func (s *Session) startReplayLocked(c *conn, begin, end uint64, keepPending bool
 			s.log.LogAttrs(context.Background(), slog.LevelWarn, "too many ResendRequests queued: one dropped",
 				slog.Uint64("begin", begin), slog.Uint64("end", end))
 			// Not served: the counterparty will ask again.
-			s.ret.holdLocked(begin, end)
+			s.unservedLocked(c, begin, end)
 		}
 		return
 	}
@@ -264,11 +267,21 @@ func (c *conn) runReplay(job *replayJob) {
 		// What it did not resend stays unwritten.
 		s.unsentLocked(c)
 		c.replay, c.replayQueue = nil, nil
-		if c.closing {
+		if c.closing || c.heldLogoutLocked() != 0 {
 			// Our Logout, held back behind it, is not written either.
-			s.disconnectLocked(c, &LogoutError{Text: text, Err: cause})
+			reason := &LogoutError{Text: text, Err: cause}
+			if le, ok := c.reason.(*LogoutError); ok {
+				// Closing: why we do stays told, with why it is cut short.
+				reason.ByCounterparty, reason.Text = le.ByCounterparty, le.Text
+				reason.Err = fmt.Errorf("%s: %w", text, cause)
+				c.reason = reason
+			}
+			s.disconnectLocked(c, reason)
 			return
 		}
+		// What was held back is noted unwritten too: a replay asked for
+		// again resends it from the store, and it must not go out as well.
+		c.held, c.heldFrames = reusable(c.held, s.cfg.MaxPendingBytes), c.heldFrames[:0]
 		s.logoutLocked(c, text)
 		return
 	}
@@ -281,7 +294,7 @@ func (c *conn) runReplay(job *replayJob) {
 	}
 	if missing == 0 && readErr == nil && !c.closed {
 		// Cut short, it may have dropped its last chunk unwritten.
-		s.ret.deliveredLocked(job.begin, job.end)
+		s.ret.deliveredLocked(job.begin, max(job.end, job.asked))
 	}
 	if c.closed {
 		// No replay runs on a connection ended, nor is what it held back
@@ -295,21 +308,61 @@ func (c *conn) runReplay(job *replayJob) {
 	for c.replay == nil && len(c.replayQueue) > 0 {
 		next := c.replayQueue[0]
 		c.replayQueue = c.replayQueue[1:]
-		if end := min(next.end, s.st.NextSender-1); next.begin <= end {
+		asked := min(next.end, s.st.NextSender-1)
+		end := asked
+		if seq := c.heldLogoutLocked(); seq != 0 {
+			// Our Logout goes after the replays, though asked for: the
+			// counterparty may close once it has it. It is not gap-filled
+			// either, as it is yet to be sent, under its own MsgSeqNum.
+			end = min(end, seq-1)
+		}
+		if next.begin <= end {
 			// What was held up to the end of the next replay was
 			// sequenced before it was asked for: it is released, then
 			// treated as startReplayLocked treats what is pending. What
 			// was held after stays held behind it.
 			c.releaseHeldLocked(end)
 			c.removePendingLocked(next.begin, end)
-			c.replay = &replayJob{begin: next.begin, end: end}
+			c.replay = &replayJob{begin: next.begin, end: end, asked: asked}
+		} else if next.begin <= asked {
+			// All held back: written once released, and kept until then.
+			s.ret.deliveredLocked(next.begin, asked)
 		}
 	}
 	if c.replay == nil {
 		// Release what was held back, after what is pending.
 		c.releaseHeldLocked(math.MaxUint64)
+		if c.probeOwed {
+			c.probeOwed = false
+			s.probeLocked(c)
+		}
 	}
 	c.wakeWriter()
+}
+
+// heldLogoutLocked returns the MsgSeqNum of our Logout if it is held back
+// behind a replay, 0 otherwise.
+func (c *conn) heldLogoutLocked() uint64 {
+	if len(c.heldFrames) > 0 && c.heldFrames[0].seq <= c.logoutSeq {
+		return c.logoutSeq
+	}
+	return 0
+}
+
+// unservedLocked keeps from eviction messages begin to end, asked for by a
+// ResendRequest not served, or not written: the counterparty will ask again.
+// Our Logout and the session-level messages ending the range after it are
+// not kept: nothing may ever ask for them, which would keep all that follows.
+func (s *Session) unservedLocked(c *conn, begin, end uint64) {
+	if c.logoutSeq != 0 {
+		end = min(end, max(c.lastApp, c.logoutSeq-1))
+		if begin == c.logoutSeq {
+			begin++
+		}
+	}
+	if begin <= end {
+		s.ret.holdLocked(begin, end)
+	}
 }
 
 // releaseHeldLocked moves the frames held back during a replay whose
