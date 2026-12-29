@@ -8,6 +8,7 @@ import (
 	"github.com/sylr/fix2/fix"
 	"github.com/sylr/fix2/fix/dictionary"
 	"github.com/sylr/fix2/fix/dictionary/xmldict"
+	"github.com/sylr/fix2/fix/internal/dicttest"
 )
 
 func BenchmarkValidate(b *testing.B) {
@@ -41,7 +42,9 @@ func BenchmarkValidate(b *testing.B) {
 // session does by default, every check run (Validate), and with the checks
 // against the dictionary's tables alone (UnknownTags), which do not allocate.
 func BenchmarkValidate_FIX44Groups(b *testing.B) {
-	d, err := xmldict.LoadFile("../tests/benchmarks/spec/FIX44.xml")
+	const file = "../tests/benchmarks/spec/FIX44.xml"
+	dicttest.NeedFile(b, file)
+	d, err := xmldict.LoadFile(file)
 	if err != nil {
 		b.Fatal(err)
 	}

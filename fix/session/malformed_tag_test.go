@@ -14,6 +14,7 @@ import (
 
 	"github.com/sylr/fix2/fix"
 	"github.com/sylr/fix2/fix/dictionary/xmldict"
+	"github.com/sylr/fix2/fix/internal/dicttest"
 	"github.com/sylr/fix2/fix/session"
 	"github.com/sylr/fix2/transport/mem"
 )
@@ -553,6 +554,7 @@ func TestUnusableGapFillsWarned(t *testing.T) {
 // dictionary, if it has one, for FIX 4.x as for FIXT.
 func TestMalformedTagHeaderOfDictionary(t *testing.T) {
 	now := sendingTime()
+	const fix44 = "../tests/benchmarks/spec/FIX44.xml"
 	for _, v := range []struct {
 		name  string
 		begin string
@@ -560,7 +562,7 @@ func TestMalformedTagHeaderOfDictionary(t *testing.T) {
 	}{
 		{"FIX 4.4", session.FIX44, func(t *testing.T) (*session.Session, *peer) {
 			// The whole of FIX 4.4, whose header has NoHops.
-			d, err := xmldict.LoadFile("../tests/benchmarks/spec/FIX44.xml")
+			d, err := xmldict.LoadFile(fix44)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -581,6 +583,9 @@ func TestMalformedTagHeaderOfDictionary(t *testing.T) {
 			{"SendingTime missing", "49=ACC|56=INI|34=2|11=O1|abc=1|52=" + now + "|", []string{"371", "52", "373", "1"}},
 		} {
 			t.Run(v.name+"/"+tc.name, func(t *testing.T) {
+				if v.begin == session.FIX44 {
+					dicttest.NeedFile(t, fix44)
+				}
 				synctest.Test(t, func(t *testing.T) {
 					s, p := v.start(t)
 					p.writeRaw(frameOf(v.begin, "35=D|"+tc.fields))

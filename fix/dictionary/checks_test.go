@@ -13,6 +13,7 @@ import (
 	"github.com/sylr/fix2/fix"
 	"github.com/sylr/fix2/fix/dictionary"
 	"github.com/sylr/fix2/fix/dictionary/xmldict"
+	"github.com/sylr/fix2/fix/internal/dicttest"
 )
 
 func TestValidateWith(t *testing.T) {
@@ -798,6 +799,7 @@ func TestValidate_RealDictionariesTopLevel(t *testing.T) {
 	}
 	for _, file := range files {
 		t.Run(file, func(t *testing.T) {
+			dicttest.NeedFile(t, file)
 			d, err := xmldict.LoadFile(file)
 			if err != nil {
 				t.Fatal(err)
