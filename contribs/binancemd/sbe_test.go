@@ -6,8 +6,10 @@ import (
 	"crypto/ed25519"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"os"
 	"slices"
 	"strconv"
@@ -787,5 +789,90 @@ func TestSBEFatalEndWhileOutputBlocked(t *testing.T) {
 				t.Error("two Writes ran at once")
 			}
 		})
+	}
+}
+
+// A trade whose time JSON cannot tell, past year 9999 or before year 0, fails
+// the command, told once, rather than being left out: the trades before it
+// are written, and none after.
+func TestSBETradeTimeNotJSON(t *testing.T) {
+	const ordinary = 1_760_000_000_000_000
+	for _, tc := range []struct {
+		name string
+		time int64
+		ok   bool
+	}{
+		{"last second of year 9999", time.Date(9999, 12, 31, 23, 59, 59, 0, time.UTC).UnixMicro(), true},
+		{"year 10000", time.Date(10000, 1, 1, 0, 0, 0, 0, time.UTC).UnixMicro(), false},
+		{"latest", math.MaxInt64, false},
+		{"earliest", math.MinInt64 + 1, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			x := sbeExchange(t, binancefixtest.MarketData{})
+			out, cancel, done := startSBE(t, x, nil, "trades", "BTCUSDT")
+			requests(t, x, 1)
+			trade := func(id, ts int64) {
+				x.Broadcast(&binancefix.MarketDataIncrementalTrade{TransactTime: ts, PriceExponent: -2, QtyExponent: -2,
+					Symbol: []byte("BTCUSDT"), MDEntries: []binancefix.MDEntries{{TradeID: id, MDEntryPx: 100, MDEntrySize: 1}}})
+			}
+			trade(1, ordinary)
+			waitLines(t, out, 1)
+			trade(2, tc.time)
+			trade(3, ordinary+1)
+			want := 1
+			if tc.ok {
+				want = 3
+				waitLines(t, out, want)
+				cancel()
+			}
+			// Not cancelled otherwise: the command ends by itself.
+			err := result(t, done)
+			if tc.ok && err != nil {
+				t.Errorf("command failed with %v", err)
+			}
+			if !tc.ok && (err == nil || strings.Count(err.Error(), "encoding an event") != 1) {
+				t.Errorf("command ended with %v, want the encoding error, once", err)
+			}
+			if n := strings.Count(out.String(), "\n"); n != want {
+				t.Errorf("%d trades written, want %d:\n%s", n, want, out)
+			}
+		})
+	}
+}
+
+// Encoding and writing failing both, the end tells both, and the command what
+// its cause does not tell already.
+func TestOutputEndTellsBoth(t *testing.T) {
+	w := newFailingWriter(t, 0)
+	out := newOutput(w, true, false)
+	out.trade(&tradeEvent{Type: "trade", ID: 1})
+	if err := out.flush(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-w.waiting:
+	case <-time.After(5 * time.Second):
+		t.Fatal("nothing written")
+	}
+	out.trade(&tradeEvent{Type: "trade", ID: 2, Time: time.Date(10000, 1, 1, 0, 0, 0, 0, time.UTC)})
+	encErr := out.flush()
+	if encErr == nil {
+		t.Fatal("year 10000 encoded")
+	}
+	w.fail()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	end := out.end(ctx)
+	if !errors.Is(end, encErr) || !errors.Is(end, io.ErrClosedPipe) {
+		t.Errorf("end = %v, want both failures", end)
+	}
+	if err := untold(end, fmt.Errorf("writing: %w", encErr)); errors.Is(err, encErr) || !errors.Is(err, io.ErrClosedPipe) {
+		t.Errorf("untold besides the encoding failure: %v, want the write's alone", err)
+	}
+	if err := untold(end, errors.Join(encErr, io.ErrClosedPipe)); err != nil {
+		t.Errorf("untold besides both: %v, want nothing", err)
+	}
+	if err := untold(nil, io.EOF); err != nil {
+		t.Errorf("untold without a failure: %v", err)
 	}
 }

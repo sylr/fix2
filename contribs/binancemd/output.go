@@ -96,7 +96,8 @@ type output interface {
 	instrument(e *instrumentEvent)
 	limit(e *limitEvent)
 	// flush hands what was rendered, but tables, to the writing goroutine,
-	// waiting while its queue is full. It fails once writing did.
+	// waiting while its queue is full. It fails once writing did, or
+	// rendering an event.
 	flush() error
 	// flushContext is flush, waiting until ctx is done at most: it then
 	// fails with errOutputBlocked, keeping what was rendered for end.
@@ -130,6 +131,7 @@ func newOutput(w io.Writer, jsonLines, terminal bool) output {
 // goroutine, started on the first flush.
 type pipe struct {
 	buf    bytes.Buffer // rendered, not yet flushed
+	encErr error        // why an event could not be rendered: none is after it
 	w      io.Writer
 	start  sync.Once
 	chunks chan []byte
@@ -185,9 +187,15 @@ func (p *pipe) send(ctx context.Context) error {
 	}
 }
 
-func (p *pipe) flush() error { return p.send(context.Background()) }
+func (p *pipe) flush() error { return p.flushContext(context.Background()) }
 
-func (p *pipe) flushContext(ctx context.Context) error { return p.send(ctx) }
+func (p *pipe) flushContext(ctx context.Context) error {
+	err := p.send(ctx)
+	if p.encErr != nil {
+		return p.encErr
+	}
+	return err
+}
 
 func (p *pipe) failure(ctx context.Context) error {
 	select {
@@ -201,15 +209,34 @@ func (p *pipe) failure(ctx context.Context) error {
 func (p *pipe) end(ctx context.Context) error {
 	err := p.send(ctx)
 	close(p.chunks)
-	if err != nil {
-		return err
+	if err == nil {
+		select {
+		case <-p.done:
+			err = p.err
+		case <-ctx.Done():
+			err = errOutputBlocked
+		}
 	}
-	select {
-	case <-p.done:
-		return p.err
-	case <-ctx.Done():
-		return errOutputBlocked
+	return errors.Join(p.encErr, err)
+}
+
+// untold returns what of endErr, an output's end, cause does not tell already:
+// the output's failure may be what stopped the command.
+func untold(endErr, cause error) error {
+	joined, ok := endErr.(interface{ Unwrap() []error })
+	if !ok {
+		if errors.Is(cause, endErr) {
+			return nil
+		}
+		return endErr
 	}
+	var errs []error
+	for _, err := range joined.Unwrap() {
+		if !errors.Is(cause, err) {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
 }
 
 // jsonOutput writes JSON lines.
@@ -219,8 +246,14 @@ type jsonOutput struct {
 }
 
 func (o *jsonOutput) write(v any) {
-	// The events always encode.
-	_ = o.enc.Encode(v)
+	if o.encErr != nil {
+		return // the output ends before the event missing
+	}
+	// A time beyond year 9999 does not encode, for one: nothing of the event
+	// is written then.
+	if err := o.enc.Encode(v); err != nil {
+		o.encErr = fmt.Errorf("encoding an event: %w", err)
+	}
 }
 
 func (o *jsonOutput) trade(e *tradeEvent)           { o.write(e) }
