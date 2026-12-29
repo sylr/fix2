@@ -13,6 +13,7 @@ import (
 	"math/big"
 	"net"
 	"runtime"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -139,7 +140,8 @@ func TestAcceptContext(t *testing.T) {
 	roundTrip(t, c)
 }
 
-// acceptAfterCancel checks that the listener accepts a fresh connection.
+// acceptAfterCancel checks that the listener accepts a fresh connection, after
+// those already waiting.
 func acceptAfterCancel(t *testing.T, l *Listener) {
 	t.Helper()
 	c, err := net.Dial("tcp", l.Addr().String())
@@ -149,11 +151,16 @@ func acceptAfterCancel(t *testing.T, l *Listener) {
 	defer c.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
-	a, err := l.Accept(ctx)
-	if err != nil {
-		t.Fatalf("Accept after a canceled Accept = %v, want success", err)
+	for {
+		a, err := l.Accept(ctx)
+		if err != nil {
+			t.Fatalf("Accept after a canceled Accept = %v, want success", err)
+		}
+		a.Close()
+		if a.RemoteAddr().String() == c.LocalAddr().String() {
+			return
+		}
 	}
-	a.Close()
 }
 
 // A canceled Accept must not leave its deadline behind: the cancellation
@@ -287,5 +294,96 @@ func TestMutualTLS(t *testing.T) {
 	bad := &Dialer{Addresses: []string{l.Addr().String()}, TLS: &tls.Config{MinVersion: tls.VersionTLS12}}
 	if _, err := bad.Dial(ctx); err == nil {
 		t.Error("TLS dial without trusting the server succeeded")
+	}
+}
+
+// An Accept waiting for its turn behind another gives up once its own
+// context is done, and leaves the listener to the other.
+func TestAcceptCanceledBehindAnother(t *testing.T) {
+	l := listen(t, nil)
+	first := make(chan error, 1)
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		c, err := l.Accept(ctx)
+		if c != nil {
+			c.Close()
+		}
+		first <- err
+	}()
+	for deadline := time.Now().Add(5 * time.Second); len(l.accepting) == 0; time.Sleep(time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("the first Accept did not start")
+		}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	if _, err := l.Accept(ctx); !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("Accept behind another = %v, want context.DeadlineExceeded", err)
+	}
+	if d := time.Since(start); d > 5*time.Second {
+		t.Errorf("Accept behind another returned after %v", d)
+	}
+	select {
+	case err := <-first:
+		t.Fatalf("the first Accept ended with the second: %v", err)
+	default:
+	}
+	c, err := net.Dial("tcp", l.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	if err := <-first; err != nil {
+		t.Errorf("the first Accept = %v, want the connection", err)
+	}
+	acceptAfterCancel(t, l)
+}
+
+// noticedContext tells when Done is first called.
+type noticedContext struct {
+	context.Context
+	once   sync.Once
+	called chan struct{}
+}
+
+func (c *noticedContext) Done() <-chan struct{} {
+	c.once.Do(func() { close(c.called) })
+	return c.Context.Done()
+}
+
+// Closing the listener ends the Accept running, then the one waiting for its
+// turn.
+func TestCloseEndsAccepts(t *testing.T) {
+	l := listen(t, nil)
+	errs := make(chan error, 2)
+	for i := range 2 {
+		ctx := &noticedContext{Context: context.Background(), called: make(chan struct{})}
+		go func() {
+			_, err := l.Accept(ctx)
+			errs <- err
+		}()
+		select {
+		case <-ctx.called: // in Accept, taking its turn
+		case <-time.After(5 * time.Second):
+			t.Fatal("Accept not called")
+		}
+		for deadline := time.Now().Add(5 * time.Second); i == 0 && len(l.accepting) == 0; time.Sleep(time.Millisecond) {
+			if time.Now().After(deadline) {
+				t.Fatal("the first Accept did not start")
+			}
+		}
+	}
+	l.Close()
+	for range 2 {
+		select {
+		case err := <-errs:
+			if !errors.Is(err, net.ErrClosed) {
+				t.Errorf("Accept = %v, want net.ErrClosed", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("Accept still waits on a closed listener")
+		}
 	}
 }

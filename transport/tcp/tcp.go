@@ -101,7 +101,10 @@ type Listener struct {
 	l   *net.TCPListener
 	tls *tls.Config
 
-	mu sync.Mutex // serializes Accept, which moves the listener's deadline
+	// accepting holds a value while an Accept runs: it serializes them, as
+	// they move the listener's deadline. A channel, unlike a mutex, lets one
+	// waiting for its turn give up once its context is done.
+	accepting chan struct{}
 }
 
 var _ transport.Listener = (*Listener)(nil)
@@ -113,13 +116,18 @@ func Listen(addr string, tlsConfig *tls.Config) (*Listener, error) {
 	if err != nil {
 		return nil, fmt.Errorf("tcp: listen %s: %w", addr, err)
 	}
-	return &Listener{l: l.(*net.TCPListener), tls: tlsConfig}, nil
+	return &Listener{l: l.(*net.TCPListener), tls: tlsConfig, accepting: make(chan struct{}, 1)}, nil
 }
 
-// Accept implements transport.Listener.
+// Accept implements transport.Listener. Concurrent calls take turns, each
+// until its own ctx is done.
 func (l *Listener) Accept(ctx context.Context) (transport.Conn, error) {
-	l.mu.Lock()
-	defer l.mu.Unlock()
+	select {
+	case l.accepting <- struct{}{}:
+		defer func() { <-l.accepting }()
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
 	fired := make(chan struct{})
 	stop := context.AfterFunc(ctx, func() {
 		defer close(fired)
