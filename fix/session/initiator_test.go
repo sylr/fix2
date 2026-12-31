@@ -567,9 +567,9 @@ func (g *syncGate) Sync(ctx context.Context, _, _ uint64) error {
 	return nil
 }
 
-// The answer to the counterparty's Logout is the last message sent: what
-// the counterparty sends while it waits to be written goes unanswered, and
-// uses up no MsgSeqNum, a ResendRequest included.
+// Our answer to the counterparty's Logout is the last message sent: what it
+// sends meanwhile is not answered, but a ResendRequest (see
+// TestAfterLogoutAnswer).
 func TestLogoutAnswerIsLast(t *testing.T) {
 	for _, tc := range []struct {
 		name string
@@ -578,7 +578,7 @@ func TestLogoutAnswerIsLast(t *testing.T) {
 		{"nothing more", nil},
 		{"TestRequest", func(p *peer) { p.send("1", 0, "112", "PING") }},
 		{"Reject", func(p *peer) { p.send("1", 0) }},
-		{"ResendRequest", func(p *peer) { p.send("2", 0, "7", "1", "16", "0") }},
+		{"another Logout", func(p *peer) { p.send("5", 0) }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -586,7 +586,7 @@ func TestLogoutAnswerIsLast(t *testing.T) {
 				buf := &logBuffer{}
 				l := mem.Listen("acceptor")
 				s, rec := startInitiator(t, l, func(c *session.Config) {
-					c.Store = st
+					c.Store, c.LogoutTimeout = st, 0
 					c.Logger = slog.New(slog.NewTextHandler(buf, nil))
 				})
 				// Before the cleanup above, which would wait for the Sync.
@@ -610,6 +610,7 @@ func TestLogoutAnswerIsLast(t *testing.T) {
 				st.block.Store(false)
 				release()
 				p.expect("5", "34", "2")
+				p.expectNothing(9 * time.Second)
 				p.expectSilentEnd()
 				if n := s.NextSenderSeqNum(); n != 3 {
 					t.Errorf("NextSenderSeqNum = %d, want 3: nothing after our Logout", n)
@@ -653,6 +654,41 @@ func TestLogoutAnswerAfterReplayAskedBefore(t *testing.T) {
 		if n := s.NextSenderSeqNum(); n != 4 {
 			t.Errorf("NextSenderSeqNum = %d, want 4", n)
 		}
+	})
+}
+
+// A replay asked for after the counterparty's Logout, our answer still waiting
+// for the writer, follows what was waiting: an order not yet sent goes out as
+// itself first, then our Logout.
+func TestReplayAskedBeforeLogoutAnswerWritten(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		st := &syncGate{Store: memstore.New(), entered: make(chan struct{}, 1), release: make(chan struct{})}
+		l := mem.Listen("acceptor")
+		s, rec := startInitiator(t, l, func(c *session.Config) { c.Store = st })
+		release := sync.OnceFunc(func() { close(st.release) })
+		t.Cleanup(release)
+		p := acceptPeer(t, l)
+		p.expect("A")
+		p.send("A", 0, "98", "0", "108", "30")
+		rec.wait(t, func() bool { return rec.logons == 1 })
+		st.block.Store(true)
+		for _, id := range []string{"O1", "O2"} { // O1 at the writer, O2 behind
+			if _, err := s.Send(context.Background(), order(id)); err != nil {
+				t.Fatal(err)
+			}
+			synctest.Wait()
+		}
+		p.send("5", 0)
+		p.send("2", 0, "7", "3", "16", "0")
+		waitFor(t, func() bool { return s.NextTargetSeqNum() == 4 })
+		st.block.Store(false)
+		release()
+		p.expect("D", "34", "2", "11", "O1")
+		p.expect("D", "34", "3", "11", "O2")
+		p.expect("5", "34", "4")
+		p.expect("D", "34", "3", "43", "Y", "11", "O2")
+		p.expect("4", "34", "4", "43", "Y", "123", "Y", "36", "5")
+		p.expectSilentEnd()
 	})
 }
 

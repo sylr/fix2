@@ -469,7 +469,7 @@ func (d *delivery) persistLocked(force bool) error {
 	}
 	d.holdLocked(s.st.Generation)
 	if s.c != nil {
-		s.disconnectLocked(s.c, &LogoutError{Text: "store failure", Err: err})
+		s.storeFailedLocked(s.c, err)
 	}
 	return err
 }

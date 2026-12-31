@@ -153,7 +153,7 @@ func (c *conn) handleFrame(frame []byte) {
 		s.mu.Unlock()
 		return
 	}
-	if c.peerLoggedOut {
+	if c.peerLoggedOut && !s.handledAfterLogoutLocked(c, m) {
 		// Its last message: what follows is not handled, as what it held
 		// after it is not (see advanceLocked).
 		s.log.LogAttrs(context.Background(), slog.LevelInfo, "message after the counterparty's Logout ignored", s.msgTypeAttr(m), s.seqAttr(m))
@@ -172,6 +172,32 @@ func (c *conn) handleFrame(frame []byte) {
 	if fromAdmin {
 		s.handler.FromAdmin(s.callbackCtx(), s, m, in)
 	}
+}
+
+// handledAfterLogoutLocked tells whether m is handled, received after the
+// counterparty's Logout: while it has yet to disconnect, a ResendRequest, as
+// our answer may show it messages it misses, then a new Logout, with which it
+// logs out again. Any other Logout is not answered: two sides answering each
+// other's would not stop. Neither is once the time it had is over, the write
+// of our answer perhaps still going on: it would use up sequence numbers for
+// what is not sent.
+func (s *Session) handledAfterLogoutLocked(c *conn, m *fix.Message) bool {
+	now := time.Now()
+	if !c.awaitHangup || !now.Before(c.closeDeadline) || !c.hangupDeadline.IsZero() && !now.Before(c.hangupDeadline) {
+		return false
+	}
+	if bytes.Equal(m.Get(tagPossDupFlag), yes) {
+		// Sent before: a ResendRequest is not served again for that.
+		return false
+	}
+	switch string(m.MsgType()) {
+	case "2":
+		return true
+	case "5":
+		seq, err := fix.ParseInt(m.Get(tagMsgSeqNum))
+		return c.resendSeq != 0 && err == nil && seq > 0 && uint64(seq) >= s.st.NextTarget && uint64(seq) > c.resendSeq
+	}
+	return false
 }
 
 var (
@@ -1541,6 +1567,10 @@ func dropField(body []byte, tag int, p *fix.Profile) []byte {
 // the counterparty's is answered, once the messages before it are recovered
 // if some are missing.
 func (s *Session) onLogoutLocked(c *conn, m *fix.Message, frame []byte, in Inbound, now time.Time) {
+	if c.awaitHangup {
+		s.onLogoutAgainLocked(c, m, in, now)
+		return
+	}
 	text := withhold(m, tagText, string(m.Get(tagText)), "text withheld")
 	if s.phase == phaseLogoutSent {
 		// The answer to ours, if it comes from the counterparty.
@@ -1605,12 +1635,51 @@ func (s *Session) onLogoutLocked(c *conn, m *fix.Message, frame []byte, in Inbou
 		s.markLocked(in.Seq)
 	}
 	s.sendLogoutLocked(c, "")
-	s.phase = phaseLogoutSent
+	if s.c == c { // not disconnected, the answer not stored
+		s.phase = phaseLogoutSent
+	}
 	c.peerLoggedOut = true
+	// Closing already, the Logout of a stalled handler its last, c does not
+	// wait: nothing answered this one.
+	c.awaitHangup = !c.closing
+	c.peerLogoutSeq = in.Seq
 	s.closeAfterFlushLocked(c, &LogoutError{ByCounterparty: true, Text: text})
 	if next {
 		// Closing: what is kept after the Logout stays kept, as when the
 		// Logout itself was kept.
+		s.advanceLocked(c, in.Seq+1)
+	}
+}
+
+// onLogoutAgainLocked handles a Logout of the counterparty, whose first one
+// was answered, after a ResendRequest: it missed messages, our answer perhaps
+// among them, and logs out again (Session Layer, state 15). It is answered
+// even ahead of a gap, which only the messages ignored since its first Logout
+// can leave: they are asked for again on the next connection. One received
+// already does not get here (see handledAfterLogoutLocked).
+func (s *Session) onLogoutAgainLocked(c *conn, m *fix.Message, in Inbound, now time.Time) {
+	if !s.checkHeaderLocked(c, m, in.Seq, now) {
+		return
+	}
+	next, verr := in.Seq == s.st.NextTarget, s.validateAdmin(m)
+	if next {
+		s.markLocked(in.Seq)
+	}
+	if verr != nil {
+		// Logged only, as nothing is sent now; not answered.
+		s.rejectValidationLocked(m, verr)
+	} else {
+		s.lastProcessedLocked(m, in)
+		s.log.LogAttrs(context.Background(), slog.LevelInfo, "counterparty logged out again")
+		if c.firstLogout == 0 {
+			c.firstLogout = c.logoutSeq
+		}
+		c.resendSeq, c.peerLogoutSeq = 0, in.Seq
+		c.closing = false // for this Logout only: closeDeadline stays
+		s.sendLogoutLocked(c, "")
+		c.closing = true
+	}
+	if next {
 		s.advanceLocked(c, in.Seq+1)
 	}
 }
@@ -1793,6 +1862,9 @@ func (s *Session) onResendRequestLocked(c *conn, m *fix.Message, in Inbound, now
 		if s.prof.isInfinity(e) || e > last {
 			e = last
 		}
+		if c.awaitHangup && in.Seq >= s.st.NextTarget && in.Seq > c.peerLogoutSeq {
+			c.resendSeq = max(in.Seq, c.resendSeq)
+		}
 		if !s.cfg.ServeResendRequestSeqTooLow && in.Seq < s.st.NextTarget && !in.PossDup {
 			// Handled below: too low without PossDup logs out.
 		} else if uint64(begin) <= e {
@@ -1803,6 +1875,11 @@ func (s *Session) onResendRequestLocked(c *conn, m *fix.Message, in Inbound, now
 			s.log.LogAttrs(context.Background(), slog.LevelInfo, "ResendRequest for nothing sent yet",
 				s.numAttr(m, "begin", tagBeginSeqNo, int64(begin)), s.numAttr(m, "end", tagEndSeqNo, int64(end)), slog.Uint64("last_sent", last))
 		}
+	}
+	if c.closing && in.Seq > s.st.NextTarget {
+		// Nothing more is asked for: not counted, it is asked for again
+		// with what is missing before it, on the next connection.
+		return
 	}
 	switch s.checkSeqLocked(c, m, in) {
 	case seqTooHigh:

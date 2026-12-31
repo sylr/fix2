@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"os"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -83,12 +84,18 @@ type conn struct {
 	closeDeadline       time.Time // closing, when a replay holding back our Logout is cut short
 	logoutText          string    // the Text of our Logout, why we logged out
 	logoutSeq           uint64    // the MsgSeqNum of our Logout, once queued; 0 before
+	firstLogout         uint64    // that of our first one, if we answered several; 0 otherwise
+	peerLogoutSeq       uint64    // the highest MsgSeqNum of a Logout of the counterparty we answered
 	peerLoggedOut       bool      // the counterparty's Logout handled: what it sends after is not
+	awaitHangup         bool      // closing, its Logout answered: it disconnects first (see awaitingHangupLocked)
+	hangupDeadline      time.Time // all written, when it is no longer waited for; zero before
+	resendSeq           uint64    // awaitHangup: a Logout above it is a new one, sent after a ResendRequest; 0 if none came since our answer
 	timer               *time.Timer
-	testReqs            uint64 // TestRequests sent, for their IDs
-	probeWanted         bool   // an acknowledgement probe waits for AckProbeMinInterval
-	probeOwed           bool   // one waits for the replays to end
-	lastApp             uint64 // the MsgSeqNum of the last application message queued, 0 if none
+	timerAt             time.Time // when timer fires, zero once it did
+	testReqs            uint64    // TestRequests sent, for their IDs
+	probeWanted         bool      // an acknowledgement probe waits for AckProbeMinInterval
+	probeOwed           bool      // one waits for the replays to end
+	lastApp             uint64    // the MsgSeqNum of the last application message queued, 0 if none
 
 	acceptDone  <-chan struct{} // closed when the acceptor stops admitting Logons
 	logonExtra  []byte          // fields the handler added to our Logons
@@ -234,6 +241,7 @@ func (s *Session) attach(tc transport.Conn, framer *fix.Framer) (*conn, error) {
 		s.phase = phaseLogonSent
 	}
 	c.logonDeadline = now.Add(s.cfg.LogonTimeout)
+	c.timerAt = c.logonDeadline
 	c.timer = time.AfterFunc(s.cfg.LogonTimeout, func() { s.onTimer(c) })
 	s.stats.Connections.Add(1)
 	s.startRetentionLocked()
@@ -260,6 +268,10 @@ var (
 	errStoreTimeout     = errors.New("session: a store write took longer than StoreTimeout")
 	errClosing          = errors.New("session: nothing is sent after our last Logout")
 )
+
+// hangupWait is how long the counterparty has to disconnect once its Logout
+// is answered, as FIXT's test case 13b has it.
+const hangupWait = 10 * time.Second
 
 // run reads and handles the connection's messages until it closes, then
 // waits for its writer and returns why it closed.
@@ -372,7 +384,8 @@ func (s *Session) disconnectLocked(c *conn, reason error) {
 // after it (see startReplayLocked); those asked for before it go first, our
 // Logout held back behind them for LogoutTimeout at most, as long as the
 // counterparty waits for it: then they are cut short (see onTimer). What is
-// left to write, WriteTimeout bounds.
+// left to write, WriteTimeout bounds. With c.awaitHangup, the counterparty
+// disconnects first, within that time too (see awaitingHangupLocked).
 func (s *Session) closeAfterFlushLocked(c *conn, reason error) {
 	if c.closed || c.closing {
 		return
@@ -384,12 +397,63 @@ func (s *Session) closeAfterFlushLocked(c *conn, reason error) {
 	c.wakeWriter()
 }
 
+// awaitingHangupLocked tells whether c, all it had to send written, waits for
+// the counterparty, whose Logout it answered, to disconnect: for hangupWait,
+// and until closeDeadline at most. FIX leaves it to the side that began the
+// logout, which may first ask for messages it misses (see handleFrame). The
+// writer calls it, idle.
+func (s *Session) awaitingHangupLocked(c *conn) bool {
+	if !c.awaitHangup {
+		return false
+	}
+	if c.hangupDeadline.IsZero() {
+		c.hangupDeadline = c.lastWrite.Add(hangupWait)
+		if c.closeDeadline.Before(c.hangupDeadline) {
+			c.hangupDeadline = c.closeDeadline
+		}
+		s.armLocked(c)
+	}
+	return true
+}
+
+// closeCutsReplay tells whether closeDeadline ends c, closing, for a replay.
+// Awaiting the counterparty's hangup, only for one that runs, or holds our
+// first answer back: another waits for the writer, perhaps writing that
+// answer, which WriteTimeout bounds, and is not started then (see writeLoop).
+func (c *conn) closeCutsReplay() bool {
+	if !c.awaitHangup {
+		return c.replaying()
+	}
+	return c.replay != nil && (c.replay.running || len(c.heldFrames) > 0 && c.heldFrames[0].seq <= c.firstLogoutSeq())
+}
+
+// hangupOverLocked disconnects c, whose counterparty did not in time.
+func (s *Session) hangupOverLocked(c *conn) {
+	s.log.LogAttrs(context.Background(), slog.LevelWarn, "counterparty still connected after our answer to its Logout: disconnecting")
+	s.disconnectLocked(c, c.reason)
+}
+
+// cutReplayLocked disconnects c, closing, for a replay not done by
+// closeDeadline.
+func (s *Session) cutReplayLocked(c *conn) {
+	what := "our Logout, held back behind a resend, not written within "
+	if c.awaitHangup && c.heldLogoutLocked() == 0 {
+		what = "a resend asked for after our Logout not done within "
+	}
+	reason := &LogoutError{Err: errors.New(what + s.logoutTimeout().String())}
+	if le, ok := c.reason.(*LogoutError); ok {
+		reason.ByCounterparty, reason.Text = le.ByCounterparty, le.Text
+	}
+	c.reason = reason
+	s.disconnectLocked(c, reason)
+}
+
 // writeLoop writes what is queued until the connection closes.
 func (c *conn) writeLoop() {
 	s := c.s
 	for {
 		s.mu.Lock()
-		for len(c.pending) == 0 && (c.replay == nil || c.replay.running) && !c.closed && !c.closing && !c.writerStop {
+		for len(c.pending) == 0 && (c.replay == nil || c.replay.running) && !c.closed && !c.writerStop && (!c.closing || s.awaitingHangupLocked(c)) {
 			s.mu.Unlock()
 			<-c.wake
 			s.mu.Lock()
@@ -398,10 +462,19 @@ func (c *conn) writeLoop() {
 			s.mu.Unlock()
 			return
 		}
+		c.hangupDeadline = time.Time{}
 		// What is pending was sequenced before the replay was asked for:
 		// it goes first. Messages sequenced since are held behind it.
 		if job := c.replay; job != nil && !job.running && len(c.pending) == 0 {
+			if c.closing && !time.Now().Before(c.closeDeadline) {
+				s.cutReplayLocked(c)
+				s.mu.Unlock()
+				return
+			}
 			job.running = true
+			if c.closing {
+				s.armLocked(c) // closeDeadline cuts it short
+			}
 			s.mu.Unlock()
 			c.runReplay(job)
 			continue
@@ -410,6 +483,24 @@ func (c *conn) writeLoop() {
 			s.disconnectLocked(c, c.reason)
 			s.mu.Unlock()
 			return
+		}
+		if c.awaitHangup && !time.Now().Before(c.closeDeadline) {
+			// The write of what precedes them having gone on past the time
+			// the counterparty had, the answers after the first are not sent.
+			n := slices.IndexFunc(c.frames, func(f pendingFrame) bool { return f.seq > c.firstLogoutSeq() })
+			switch {
+			case n == 0 && c.replay != nil:
+				s.cutReplayLocked(c)
+				s.mu.Unlock()
+				return
+			case n == 0:
+				s.hangupOverLocked(c)
+				s.mu.Unlock()
+				return
+			case n > 0:
+				c.frames = c.frames[:n]
+				c.pending = c.pending[:c.frames[n-1].end]
+			}
 		}
 		buf, frames := c.pending, c.frames
 		c.pending, c.frames = c.spare[:0], c.spareFrames[:0]
@@ -427,6 +518,7 @@ func (c *conn) writeLoop() {
 		s.mu.Unlock()
 
 		var err error
+		sealErr := false
 		if s.syncer != nil {
 			err = c.sync(gen, frames[len(frames)-1].seq)
 		}
@@ -434,6 +526,7 @@ func (c *conn) writeLoop() {
 		if err == nil && sealing {
 			// An Encrypter's failure is the write's: the connection closes.
 			wire, ends, err = c.seal(buf, frames)
+			sealErr = err != nil
 		}
 		if err == nil {
 			c.tc.SetWriteDeadline(time.Now().Add(s.cfg.WriteTimeout))
@@ -447,7 +540,11 @@ func (c *conn) writeLoop() {
 		if err != nil && !c.closed {
 			// What it did not write stays unwritten: disconnectLocked notes
 			// it.
-			s.disconnectLocked(c, &LogoutError{Text: "write failed", Err: err})
+			var reason error = &LogoutError{Text: "write failed", Err: err}
+			if sealErr || errors.Is(err, os.ErrDeadlineExceeded) {
+				reason = c.cutShortLocked("write failed", err)
+			}
+			s.disconnectLocked(c, reason)
 		}
 		c.writing = 0
 		s.mu.Unlock()
@@ -503,7 +600,7 @@ func (c *conn) sync(gen, upTo uint64) error {
 			s.haltLocked(fmt.Errorf("making messages up to %d durable: %w", upTo, err))
 		}
 	}
-	s.disconnectLocked(c, &LogoutError{Text: "store failure", Err: err})
+	s.storeFailedLocked(c, err)
 	return err
 }
 
@@ -538,6 +635,7 @@ func (c *conn) watchSync(seen uint64, times int) {
 // they take.
 func (c *conn) wrote(buf []byte, frames []pendingFrame, ends []int, n int, gen, epoch uint64, resend bool) int {
 	s := c.s
+	at := time.Now() // before the Observer, and waiting for the lock
 	start, sent, done := 0, 0, 0
 	for i, f := range frames {
 		end := f.end
@@ -560,7 +658,9 @@ func (c *conn) wrote(buf []byte, frames []pendingFrame, ends []int, n int, gen, 
 	s.stats.BytesSent.Add(uint64(sent))
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	c.lastWrite = time.Now()
+	if at.After(c.lastWrite) {
+		c.lastWrite = at
+	}
 	for _, f := range frames[:done] {
 		switch {
 		case f.probe != "":
@@ -602,18 +702,19 @@ func (s *Session) onTimer(c *conn) {
 	if c.closed || s.c != c {
 		return
 	}
+	c.timerAt = time.Time{}
 	now := time.Now()
-	if c.closing && c.replaying() && !now.Before(c.closeDeadline) {
+	if c.closing && c.closeCutsReplay() && !now.Before(c.closeDeadline) {
 		// Our Logout still held back behind a replay, whose read may wait
-		// for the store as long as a resource is held: the connection
-		// ending cancels it, and the replays queued after it. Otherwise the writer writes what is queued,
-		// our Logout last, which WriteTimeout bounds: not cut short.
-		reason := &LogoutError{Err: errors.New("our Logout, held back behind a resend, not written within " + s.logoutTimeout().String())}
-		if le, ok := c.reason.(*LogoutError); ok {
-			reason.ByCounterparty, reason.Text = le.ByCounterparty, le.Text
-		}
-		c.reason = reason
-		s.disconnectLocked(c, reason)
+		// for the store as long as a resource is held, or a replay asked for
+		// after it: the connection ending cancels it, and the replays queued
+		// after it. Otherwise the writer writes what is queued, our Logout
+		// last, which WriteTimeout bounds: not cut short.
+		s.cutReplayLocked(c)
+		return
+	}
+	if c.hangupDue() && !now.Before(c.hangupDeadline) {
+		s.hangupOverLocked(c)
 		return
 	}
 	switch s.phase {
@@ -676,6 +777,12 @@ func (s *Session) onTimer(c *conn) {
 	s.armLocked(c)
 }
 
+// hangupDue tells whether c only waits for the counterparty to disconnect,
+// until hangupDeadline: nothing was queued since the writer went idle.
+func (c *conn) hangupDue() bool {
+	return !c.hangupDeadline.IsZero() && len(c.pending) == 0 && c.replay == nil
+}
+
 // armLocked sets c's timer to its next deadline.
 func (s *Session) armLocked(c *conn) {
 	if c.closed {
@@ -700,8 +807,11 @@ func (s *Session) armLocked(c *conn) {
 	}
 	if c.closing {
 		// Nothing more to send: see onTimer.
-		if c.replaying() {
+		if c.closeCutsReplay() {
 			at(c.closeDeadline)
+		}
+		if c.hangupDue() {
+			at(c.hangupDeadline)
 		}
 	} else if !c.readBlocked.IsZero() {
 		at(c.readBlocked.Add(s.cfg.deliveryStall(s.heartBt)))
@@ -720,7 +830,16 @@ func (s *Session) armLocked(c *conn) {
 	if c.probeWanted && !c.closing {
 		at(s.receipts.lastAt.Add(s.cfg.AckProbeMinInterval))
 	}
-	c.timer.Reset(max(next.Sub(now), time.Millisecond))
+	fires := now.Add(time.Millisecond)
+	if next.After(fires) {
+		fires = next
+	} else if !c.timerAt.IsZero() && !c.timerAt.After(fires) {
+		// Due, and about to fire: what goes on being read or written does
+		// not put it off.
+		return
+	}
+	c.timerAt = fires
+	c.timer.Reset(fires.Sub(now))
 }
 
 func itoa(v uint64) string { return string(appendDecimal(nil, v)) }

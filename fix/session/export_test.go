@@ -14,6 +14,14 @@ func RetentionSweeps(s *Session) uint64 {
 	return s.ret.sweeps
 }
 
+// Unsent returns the range of its messages s keeps from eviction as perhaps
+// never received, 0 if none, for tests.
+func Unsent(s *Session) (lo, hi uint64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.ret.unsentLo, s.ret.unsentHi
+}
+
 // HeldScanned returns how many messages kept ahead of a gap
 // SequenceReset-Reset handling looked at, for tests.
 func HeldScanned(s *Session) uint64 {

@@ -667,6 +667,8 @@ func (s *Session) queueLocked(h *header, body []byte, control bool) (uint64, err
 			// The sequence number may be taken: never reuse it. The
 			// session stays down until the store is sorted out.
 			s.haltLocked(fmt.Errorf("storing message %d: %w", h.seq, err))
+		} else {
+			c.cutShortLocked("could not store "+h.msgType, err) // the caller disconnects
 		}
 		return 0, fmt.Errorf("session %s: storing message %d: %w", s.id, h.seq, err)
 	}
@@ -724,7 +726,15 @@ func (s *Session) haltLocked(err error) {
 		s.receipts.notify()
 	}
 	if s.c != nil {
-		s.disconnectLocked(s.c, &LogoutError{Text: "store failure", Err: err})
+		s.storeFailedLocked(s.c, err)
+	}
+}
+
+// storeFailedLocked disconnects c for err, a store failure, telling it with
+// why c closes, if it already does.
+func (s *Session) storeFailedLocked(c *conn, err error) {
+	if !c.closed {
+		s.disconnectLocked(c, c.cutShortLocked("store failure", err))
 	}
 }
 

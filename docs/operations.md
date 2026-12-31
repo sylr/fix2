@@ -316,14 +316,29 @@ session reconnects or stops. One that does not return holds back the end
 of that connection, and so the next connection and `Done`, until it does;
 `Stop` still returns when its ctx ends.
 
-Once a connection only waits to write our last Logout (the answer to the
-counterparty's, or ours once it has answered), nothing more is sent on it:
+Once our last Logout is queued (the answer to the counterparty's, or ours
+once it has answered), nothing more is sent on it:
 what the counterparty sends meanwhile goes unanswered (a TestRequest, a
 message to reject, a ResendRequest, which it will ask again on the next
 connection), `Send` returns `ErrNotLoggedOn`, and a Reject the handler
 returns is logged, not sent. A resend asked for before still goes first.
 What the counterparty sends after its own Logout, or held after it, is not
 handled at all: it is asked for again on the next connection.
+
+The exception is a ResendRequest following the counterparty's Logout, whose
+answer may show it messages it misses: it is served, before the answer is
+written too, and a new Logout sent after it is answered again.
+
+After answering the counterparty's Logout, the session leaves it to
+disconnect, as FIX has it, for 10s after the last message sent it, unless a
+resend runs, and until `LogoutTimeout` after it queued its first answer at
+most, whether one runs or not; it then disconnects itself, and logs `counterparty still connected
+after our answer to its Logout: disconnecting`. A resend still running once
+`LogoutTimeout` passed is cut short, its reads and `Sync` cancelled, and
+`OnLogout` tells it instead of that log; the write of our Logout is not cut
+short, `WriteTimeout` bounding it.
+Meanwhile `State` is `StateLoggingOut`, `OnLogout` has yet to be called, and
+`Stop` waits too, until its ctx ends.
 
 ## Restarting an acceptor
 

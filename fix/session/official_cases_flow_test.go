@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"log/slog"
 	"slices"
 	"strconv"
 	"strings"
@@ -438,14 +439,77 @@ func TestOfficialCase12(t *testing.T) {
 
 // Case 13, receiving a Logout: a, the answer to ours, is in case 12.
 func TestOfficialCase13(t *testing.T) {
-	eachRole(t, "b", nil, func(o *official) {
-		o.put(2, "5")
-		o.expect("5", "34", "2")
-		synctest.Wait()
-		waits := len(o.frames) == 0
-		if !waits {
-			ended(o.t, o.peer)
+	var log *logBuffer
+	logged := func(c *session.Config) {
+		defaultLogoutTimeout(c)
+		log = &logBuffer{}
+		c.Logger = slog.New(slog.NewTextHandler(log, nil))
+	}
+	const warning = "counterparty still connected after our answer to its Logout"
+	// told checks the handler is told once of the peer's Logout.
+	told := func(o *official) {
+		o.t.Helper()
+		o.rec.wait(o.t, func() bool { return len(o.rec.logouts) == 1 })
+		var le *session.LogoutError
+		if !errors.As(o.rec.logouts[0], &le) || !le.ByCounterparty || le.Text != "bye" || le.Err != nil {
+			o.t.Errorf("OnLogout got %v, want the peer's Logout", o.rec.logouts[0])
 		}
-		gap(o.t, waits, "waiting for the counterparty, which began the logout, to disconnect")
+	}
+	eachRole(t, "b, the peer disconnects", logged, func(o *official) {
+		o.put(2, "5", "58", "bye")
+		o.expect("5", "34", "2")
+		time.Sleep(9 * time.Second)
+		synctest.Wait()
+		if len(o.frames) != 0 || o.s.State() != session.StateLoggingOut {
+			o.t.Fatalf("%v, want the session waiting for the peer to disconnect", o.s.State())
+		}
+		o.conn.Close()
+		synctest.Wait()
+		told(o)
+		if strings.Contains(log.String(), warning) {
+			o.t.Error("warned of a peer that disconnected")
+		}
+		o.next(3)
+	})
+	eachRole(t, "b, it does not", logged, func(o *official) {
+		o.put(2, "5", "58", "bye")
+		o.expect("5", "34", "2")
+		start := time.Now()
+		if got := msgTypes(o.untilEnd()); len(got) != 0 {
+			o.t.Errorf("sent %q after our Logout", got)
+		}
+		if d := time.Since(start); d != 10*time.Second {
+			o.t.Errorf("disconnected after %v, want 10s", d)
+		}
+		told(o)
+		if !strings.Contains(log.String(), warning) {
+			o.t.Error("no warning")
+		}
+	})
+	// The peer finds from our Logout it misses messages, asks for them, then
+	// logs out again: Session Layer, state 15.
+	eachRole(t, "b, it asks for messages", defaultLogoutTimeout, func(o *official) {
+		if _, err := o.s.Send(context.Background(), order("O1")); err != nil {
+			o.t.Fatal(err)
+		}
+		o.expect("D", "34", "2")
+		o.put(2, "5", "58", "bye")
+		o.expect("5", "34", "3")
+		time.Sleep(5 * time.Second)
+		o.put(3, "2", "7", "2", "16", "0")
+		o.resent("D", "2", "11", "O1")
+		o.resent("4", "3", "123", "Y", "36", "4")
+		o.put(3, "5") // too low, not answered
+		o.put(4, "5")
+		o.expect("5", "34", "4")
+		o.next(5)
+		start := time.Now()
+		if got := msgTypes(o.untilEnd()); len(got) != 0 {
+			o.t.Errorf("sent %q after our Logout", got)
+		}
+		if d := time.Since(start); d != 10*time.Second {
+			o.t.Errorf("disconnected after %v, want 10s", d)
+		}
+		told(o)
 	})
 }

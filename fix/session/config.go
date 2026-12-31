@@ -317,7 +317,9 @@ type Config struct {
 	// LogonTimeout is how long to wait for the counterparty's Logon, 10s if
 	// 0. LogoutTimeout is how long to wait for its Logout reply and how long
 	// a resend under way may hold back our last Logout, once nothing more is
-	// awaited: the resend is then cut short and the connection closed. If 0,
+	// awaited: the resend is then cut short and the connection closed. It
+	// also bounds the 10s a counterparty has to disconnect once its Logout
+	// is answered, counted from the answer. If 0,
 	// it is twice the heartbeat interval in effect, as FIX recommends: the
 	// one agreed at logon, HeartBtInt before; 2s when that is 0.
 	LogonTimeout, LogoutTimeout time.Duration

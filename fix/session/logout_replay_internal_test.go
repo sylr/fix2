@@ -192,6 +192,15 @@ func TestUnservedWithoutLogout(t *testing.T) {
 	}
 }
 
+// Having answered several Logouts, none of ours is kept from eviction.
+func TestUnservedBetweenLogouts(t *testing.T) {
+	s := &Session{}
+	s.unservedLocked(&conn{firstLogout: 5, logoutSeq: 6, lastApp: 4}, 5, 6)
+	if s.ret.unsentLo != 0 {
+		t.Errorf("kept %d to %d, want none", s.ret.unsentLo, s.ret.unsentHi)
+	}
+}
+
 // A replay cut short keeps from eviction what it was to resend and what was
 // held back, not our Logout, written since: resent, nothing is left kept.
 func TestUnsentWithoutLogout(t *testing.T) {

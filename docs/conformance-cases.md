@@ -73,7 +73,7 @@ is none. QuickFIX's scripts (`TestConformance`) are left out: they run with
 | 11 c | Reset lowering | covered | none found |
 | 12, 13 a | our Logout, answered or not | covered; choice: waits twice HeartBtInt, SL §4.6, not 10s | `TestLogoutReasonIsOurs`, `TestLogoutTimeoutDefault` |
 | 12 | silent after our Logout | gap: Heartbeats and a TestRequest go on | none found |
-| 13 b | Logout received | **gap: disconnects at once after answering** | `TestInitiator_ResendsOnRequest` (that it disconnects) |
+| 13 b | Logout received | covered: 10s, less with a shorter `LogoutTimeout`; still connected after, a warning logged where the case has an error | `TestLogoutAnswerWait`, `TestAfterLogoutAnswer` |
 
 ## Messages and applications
 
